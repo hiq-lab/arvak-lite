@@ -40,7 +40,8 @@ returned.
 
 - **Dynamic circuits** (classical if/else feed-forward, arvak >= 3.0):
   `transpile` passes Qiskit `if_test`/`IfElseOp` (bit, register and simple
-  `expr` conditions: `b`, `!b`, `b == v`, `b != v`, `reg == v`, `reg != v`),
+  `expr` conditions: `b`, `!b`, `b == v`, `b != v`, `reg == v`, `reg != v`,
+  `bool(reg)` = `reg != 0`, `!reg` = `reg == 0`),
   Cirq `with_classical_controls` (`KeyCondition`, `SympyCondition` of the form
   `key == int` / `key != int`, several conditions as a conjunction) and
   PennyLane mid-circuit measurements (`reset=True` included) with `qml.cond`
