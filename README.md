@@ -31,7 +31,6 @@ With framework extras:
 pip install arvak-lite[qiskit]      # Qiskit + transpiler plugin
 pip install arvak-lite[cirq]        # Cirq
 pip install arvak-lite[pennylane]   # PennyLane
-pip install arvak-lite[pulser]      # Pulser (Pasqal)
 pip install arvak-lite[qrisp]       # Qrisp
 pip install arvak-lite[qbraid]      # qBraid multi-backend
 pip install arvak-lite[all]         # Everything
@@ -87,27 +86,74 @@ transpile(
 
 ## Supported frameworks
 
-| Framework | Type | Round-trip |
+| Framework | Input | Output |
 |---|---|---|
-| Qiskit | `QuantumCircuit` | Yes |
-| Cirq | `cirq.Circuit` | Yes |
-| PennyLane | QNode / tape | Yes |
-| Pulser | `Sequence` (digital) | QASM output |
-| Qrisp | `QuantumCircuit` / `QuantumSession` | Yes |
-| OpenQASM | `str` (2.0 / 3.0) | Yes |
-| Arvak | `arvak.Circuit` | Yes |
+| Qiskit | `QuantumCircuit` | `QuantumCircuit` on the same qubits, clbits and registers |
+| Cirq | `cirq.Circuit` | `cirq.Circuit` on the same qubit objects and measurement keys |
+| PennyLane | `QuantumScript`/tape, QNode | same type; the original measurements (`expval`, `probs`, `sample`, ...) and shots are kept |
+| Qrisp | `QuantumCircuit` / `QuantumSession` | `QuantumCircuit` on the same qubits and clbits |
+| OpenQASM | `str` (3.0, or 2.0 with `qelib1.inc`; custom `gate` definitions are inlined) | OpenQASM 3.0 `str` |
+| Arvak | `arvak.Circuit` | `arvak.Circuit` |
+| Pulser | — | raises `NotImplementedError` (pulse-level sequences are not gate circuits) |
+
+Compiled circuits are equivalent to the input up to a global phase. Gates Arvak
+does not have natively (`u1`, `cu3`, `rzx`, `mcx`, `unitary`, custom gates, ...)
+are expanded through the framework's own definitions first. Unbound
+parameters, control flow and classically conditioned gates raise `ValueError`.
+
+### Compiling for a device (`coupling_map`)
+
+With a coupling map the result lives on the device's *physical* qubits
+`0..N-1` (`q[i]` in Qiskit, `cirq.LineQubit(i)`, PennyLane wire `i`):
+
+- every two-qubit gate sits on a coupling-map edge;
+- measurements keep their classical bits (Qiskit/Qrisp/QASM), Cirq measurement
+  keys are kept, and PennyLane measurement processes are moved to the physical
+  wire each logical wire ends on;
+- terminal measurements stay terminal: they are moved through the routing
+  SWAPs that follow them before basis translation, so backends that only allow
+  final measurements accept the result.
+
+`transpile` does not report the initial/final layout for Qiskit outputs. If you
+need `circuit.layout` (EstimatorV2: `observable.apply_layout(isa.layout)`), use
+the Qiskit plugin stages (`routing_method="arvak"`), which follow Qiskit's
+layout contract.
+
+### Metrics
+
+`return_metrics=True` returns `(circuit, metrics)` with `time_ms`,
+`gate_count` (gates, without measure/reset/barrier/delay),
+`two_qubit_gate_count`, `depth`, `num_qubits`, `ops` (counts per operation)
+and `arvak_version`.
+
+## Compatibility
+
+arvak-lite uses only Arvak's core API (`from_qasm`, `to_qasm`, `compile`,
+`CouplingMap.from_edge_list`, `BasisGates`); `tests/test_arvak_contract.py`
+pins that surface. Tested with Qiskit 2.6, Cirq 1.8, PennyLane 0.45,
+Qrisp 0.9.9, qBraid 0.13 and Pulser 1.10.
 
 ## How it works
 
-arvak-lite is a thin Python wrapper (~12 KB). The actual compilation happens in
+arvak-lite is a thin Python wrapper. The actual compilation happens in
 [Arvak](https://github.com/hiq-lab/arvak), a Rust-native compiler exposed via
 PyO3. The full compiler fits in a ~600 KB wheel — no LLVM, no JVM, no heavy
 runtime. The speed comes from Rust, not from skipping optimization passes.
 
 1. Detect the input framework from the circuit's type
-2. Convert to `arvak.Circuit`
-3. Compile in Rust (gate decomposition, routing, optimization)
-4. Convert back to the original framework type
+2. Convert to `arvak.Circuit` (index-preserving, via OpenQASM)
+3. Compile in Rust (layout, routing, basis translation, optimization)
+4. Rebuild the original framework type on the caller's own qubits and bits
+
+## Development
+
+```bash
+pip install -e ".[dev,test,qiskit,cirq,pennylane,qrisp]"
+pytest tests -n auto
+```
+
+Every framework is tested against its own simulator: unitaries are compared up
+to global phase, measured circuits by exact outcome distributions.
 
 ## License
 
