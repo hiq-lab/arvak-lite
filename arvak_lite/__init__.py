@@ -11,5 +11,5 @@ from __future__ import annotations
 
 from arvak_lite.transpile import transpile
 
-__version__ = "0.1.3"
+__version__ = "0.2.0"
 __all__ = ["transpile"]

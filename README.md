@@ -113,6 +113,16 @@ With a coupling map the result lives on the device's *physical* qubits
 - terminal measurements stay terminal: they are moved through the routing
   SWAPs that follow them before basis translation, so backends that only allow
   final measurements accept the result.
+- PennyLane measurements without wires (`qml.probs()`, `qml.counts()`,
+  `qml.sample()`) keep meaning "the original wires": they are pinned to the
+  physical wires of the original logical wires, in PennyLane's order for the
+  original device. `qml.state()` without wires cannot be kept on a wider
+  device and raises `ValueError`;
+- a compiled QNode keeps the original's shots, interface, differentiation
+  method and execution/gradient options. The original device is reused when it
+  already has wires `0..N-1` (or no fixed wires); otherwise a device of the
+  same name with `N` wires is created, so other device options (seed, noise)
+  are only kept if you create the device with the full device width.
 
 `transpile` does not report the initial/final layout for Qiskit outputs. If you
 need `circuit.layout` (EstimatorV2: `observable.apply_layout(isa.layout)`), use
@@ -127,6 +137,11 @@ layout contract.
 and `arvak_version`.
 
 ## Compatibility
+
+arvak-lite 0.2 requires **arvak >= 3.0.0, < 4** (it relies on 3.0's parser and
+compiler behaviour: `gphase`, exact identity resynthesis, `measure_all`
+routing, validated coupling maps). Use arvak-lite 0.1.x with arvak 2.x.
+See [CHANGELOG.md](CHANGELOG.md) for the behaviour changes in 0.2.0.
 
 arvak-lite uses only Arvak's core API (`from_qasm`, `to_qasm`, `compile`,
 `CouplingMap.from_edge_list`, `BasisGates`); `tests/test_arvak_contract.py`
