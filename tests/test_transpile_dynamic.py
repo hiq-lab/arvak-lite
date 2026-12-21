@@ -290,6 +290,32 @@ def active_reset() -> QuantumCircuit:
     return qc
 
 
+
+def register_truthiness() -> QuantumCircuit:
+    """``bool(reg)`` (any bit set) and ``!reg`` (all bits clear) conditions.
+
+    Not checked against Aer: qiskit-aer 0.18.4 evaluates both inverted
+    (``bool(reg)`` as ``reg == 0``) while it handles ``reg != 0`` correctly;
+    see ``test_register_truthiness_matches_comparison_form``.
+    """
+    from qiskit.circuit.classical import types
+
+    a, o = ClassicalRegister(2, "a"), ClassicalRegister(2, "o")
+    qc = QuantumCircuit(QuantumRegister(4, "q"), a, o)
+    qc.ry(0.8, 0)
+    qc.ry(1.9, 1)
+    qc.measure(0, a[0])
+    qc.measure(1, a[1])
+    with qc.if_test(expr.cast(a, types.Bool())) as else_:
+        qc.x(2)
+    with else_:
+        qc.ry(0.5, 2)
+    with qc.if_test(expr.logic_not(a)):
+        qc.cx(2, 3)
+    qc.measure(2, o[0])
+    qc.measure(3, o[1])
+    return qc
+
 HAND = {
     "teleport0": lambda: teleport(0),
     "teleport1": lambda: teleport(1),
@@ -298,6 +324,7 @@ HAND = {
     "nested": nested_and_measure_in_body,
     "non_contiguous": non_contiguous_register,
     "active_reset": active_reset,
+    "register_truthiness": register_truthiness,
 }
 
 
@@ -411,6 +438,42 @@ def test_exact_oracle_agrees_with_aer(name):
     got = {k.replace(" ", ""): v / shots for k, v in counts.items()}
     assert_same_distribution(got, exact_distribution(qc), atol=0.02)
 
+
+
+def test_register_truthiness_matches_comparison_form():
+    """bool(reg) == (reg != 0) and !reg == (reg == 0), checked on Aer.
+
+    Aer evaluates the comparison form correctly, so the transpiled
+    truthiness circuit is compared with Aer on the comparison form.
+    """
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit.circuit.classical import types
+
+    def build(comparison: bool):
+        a, o = ClassicalRegister(2, "a"), ClassicalRegister(1, "o")
+        qc = QuantumCircuit(QuantumRegister(3, "q"), a, o)
+        qc.ry(0.8, 0)
+        qc.ry(1.9, 1)
+        qc.measure([0, 1], a)
+        cond = expr.not_equal(a, 0) if comparison else expr.cast(a, types.Bool())
+        with qc.if_test(cond) as else_:
+            qc.x(2)
+        with else_:
+            qc.ry(0.5, 2)
+        cond = expr.equal(a, 0) if comparison else expr.logic_not(a)
+        with qc.if_test(cond):
+            qc.ry(1.1, 2)
+        qc.measure(2, o[0])
+        return qc
+
+    want = exact_distribution(build(False))
+    assert_same_distribution(exact_distribution(build(True)), want)
+    shots = 20_000
+    counts = aer.AerSimulator(seed_simulator=6).run(build(True), shots=shots).result().get_counts()
+    assert_same_distribution({k.replace(" ", ""): v / shots for k, v in counts.items()},
+                             want, atol=0.02)
+    out = transpile(build(False), coupling_map=TOPOLOGIES["linear5"], basis_gates=BASES["iqm"])
+    assert_same_distribution(exact_distribution(out), want)
 
 @pytest.mark.parametrize("bit", [0, 1])
 def test_teleportation_is_deterministic_on_aer(bit):

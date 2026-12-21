@@ -26,7 +26,7 @@ import arvak
 from qiskit import QuantumCircuit, QuantumRegister, qasm3
 from qiskit.circuit import Barrier, ClassicalRegister, Clbit, Delay, Measure, Reset
 from qiskit.circuit import library as lib
-from qiskit.circuit.classical import expr
+from qiskit.circuit.classical import expr, types
 from qiskit.circuit.library import get_standard_gate_name_mapping
 
 from arvak_lite._qasm import ConversionError, Op, ParsedCircuit, emit_qasm3, if_else
@@ -206,6 +206,14 @@ def _condition(condition: Any, cmap: dict[Any, int]) -> tuple[tuple[int, ...], i
         if len(bits) != 1:
             raise ConversionError("a register condition needs an explicit comparison")
         return bits, 1, False
+    if isinstance(node, expr.Cast) and node.type.kind is types.Bool:
+        # bool(reg) is "any bit set": reg != 0, i.e. reg == 0 with swapped branches.
+        inner = _uncast(node.operand)
+        if isinstance(inner, expr.Var):
+            bits = _bits_of(inner.var, cmap)
+            if len(bits) == 1:
+                return bits, 1, False
+            return bits, 0, True
     if isinstance(node, expr.Unary) and node.op == expr.Unary.Op.LOGIC_NOT:
         bits, value, swap = _condition(node.operand, cmap)
         if len(bits) == 1:
@@ -227,7 +235,7 @@ def _condition(condition: Any, cmap: dict[Any, int]) -> tuple[tuple[int, ...], i
             return bits, value, False
     raise ConversionError(
         f"unsupported if_else condition {condition!r}; arvak supports b, !b, b == v, "
-        "b != v, reg == v and reg != v"
+        "b != v, reg == v, reg != v, bool(reg) and !reg"
     )
 
 
