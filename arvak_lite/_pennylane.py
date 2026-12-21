@@ -13,6 +13,7 @@ measurement processes are moved onto those physical wires.
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass
 from typing import Any
 
@@ -32,6 +33,34 @@ from arvak_lite._qasm import (
 class PennyLaneContext:
     tape: Any
     qnode: Any | None
+    wires: tuple[Any, ...]
+    """Logical wires in Arvak qubit order (qubit ``i`` is ``wires[i]``)."""
+    all_wires: tuple[Any, ...]
+    """What a measurement without wires (``qml.probs()``) ranges over, in
+    PennyLane's order for the original device."""
+
+
+def _wireless(m: Any) -> bool:
+    return len(m.wires) == 0 and getattr(m, "obs", None) is None and getattr(m, "mv", None) is None
+
+
+def _all_wires(tape: Any, qnode: Any | None) -> tuple[Any, ...]:
+    """The wires a wire-less measurement covers when the original runs.
+
+    A device with fixed wires measures all of its wires in its own order.
+    Otherwise PennyLane maps the tape to standard wires
+    (``QuantumScript.map_to_standard_wires``): consecutive integer labels
+    ``0..n-1`` keep their numeric order, anything else is numbered by first
+    appearance in the operations.
+    """
+    device_wires = getattr(getattr(qnode, "device", None), "wires", None)
+    if device_wires is not None:
+        return tuple(device_wires)
+    wires = list(tape.wires)
+    if set(wires) == set(range(len(wires))):
+        return tuple(range(len(wires)))
+    op_wires = list(qml.wires.Wires.all_wires([op.wires for op in tape.operations]))
+    return tuple(op_wires + [w for w in wires if w not in op_wires])
 
 
 def _tape_of(obj: Any) -> tuple[Any, Any | None]:
@@ -54,9 +83,15 @@ def to_arvak(obj: Any) -> tuple[arvak.Circuit, PennyLaneContext]:
     for op in tape.operations:
         if isinstance(op, MidMeasureMP) or op.name.startswith("Conditional"):
             raise ConversionError("arvak does not support mid-circuit measurements or conditionals")
+    all_wires = _all_wires(tape, qnode)
+    wires = list(tape.wires)
+    if any(_wireless(m) for m in tape.measurements):
+        # Idle device wires are measured by ``qml.probs()`` & co.; carry them.
+        wires += [w for w in all_wires if w not in wires]
     gate_tape = qml.tape.QuantumScript(tape.operations, [], shots=tape.shots)
-    qasm2 = qml.to_openqasm(gate_tape, wires=tape.wires, rotations=False, measure_all=True)
-    return arvak.from_qasm(qasm2_to_arvak_qasm3(qasm2)), PennyLaneContext(tape, qnode)
+    qasm2 = qml.to_openqasm(gate_tape, wires=wires, rotations=False, measure_all=True)
+    context = PennyLaneContext(tape, qnode, tuple(wires), all_wires)
+    return arvak.from_qasm(qasm2_to_arvak_qasm3(qasm2)), context
 
 
 # ---------------------------------------------------------------------------
@@ -148,12 +183,13 @@ def _build_ops(gates: list[Op], labels: list[Any]) -> list[Any]:
 
 def from_arvak(parsed: ParsedCircuit, context: PennyLaneContext, on_device: bool) -> Any:
     tape = context.tape
-    wires = list(tape.wires)
+    wires = list(context.wires)
     final, gates = _final_positions(parsed, len(wires))
     if on_device:
         labels: list[Any] = list(range(parsed.num_qubits))
         wire_map = {wires[i]: final[i] for i in range(len(wires))}
-        measurements = [qml.map_wires(m, wire_map) for m in tape.measurements]
+        physical = [wire_map[w] for w in context.all_wires if w in wire_map]
+        measurements = [_on_device_measurement(m, wire_map, physical) for m in tape.measurements]
     else:
         if any(final[i] != i for i in range(len(wires))):
             raise ConversionError("arvak moved wires although no coupling map was given")
@@ -166,9 +202,48 @@ def from_arvak(parsed: ParsedCircuit, context: PennyLaneContext, on_device: bool
     return _qnode(context.qnode, ops, measurements, parsed.num_qubits if on_device else None)
 
 
+def _on_device_measurement(m: Any, wire_map: dict[Any, int], physical: list[int]) -> Any:
+    """Move a measurement process onto the physical wires.
+
+    A measurement without explicit wires (``qml.probs()``, ``qml.counts()``,
+    ``qml.sample()``) means "all wires of the original tape". On the wider
+    device it would silently cover every device wire, so it is pinned to the
+    physical wires of the original logical wires, in logical order.
+    """
+    from pennylane.measurements import CountsMP, ProbabilityMP, SampleMP
+
+    if not _wireless(m):
+        return qml.map_wires(m, wire_map)
+    if isinstance(m, CountsMP):
+        return qml.counts(wires=physical, all_outcomes=m.all_outcomes)
+    if isinstance(m, ProbabilityMP):
+        return qml.probs(wires=physical)
+    if isinstance(m, SampleMP):
+        return qml.sample(wires=physical)
+    raise ConversionError(
+        f"{type(m).__name__} without wires cannot be kept when compiling onto a "
+        "device: the device has more wires than the tape. Measure explicit wires "
+        "(e.g. qml.probs(wires=...) or qml.density_matrix(wires=...)) instead."
+    )
+
+
 def _qnode(original: Any, ops: list[Any], measurements: list[Any], device_wires: int | None) -> Any:
+    """A QNode that runs ``ops`` + ``measurements`` with the original's settings.
+
+    The QNode is derived with ``QNode.update`` so its shots, interface,
+    differentiation method, execution and gradient options are kept. On a
+    device (``device_wires`` given) the original device is reused when it
+    already has wires ``0..device_wires-1``; otherwise a device of the same
+    name with that many wires is created, and device-level shots move to the
+    QNode. Other device options (seed, noise, ...) cannot be carried over
+    generically; create the original device with the full device width to
+    keep them.
+    """
     device = original.device
-    if device_wires is not None:
+    updates: dict[str, Any] = {}
+    if device_wires is not None and not _covers(device, device_wires):
+        if _finite(getattr(device, "shots", None)) and not _finite(getattr(original, "shots", None)):
+            updates["shots"] = device.shots
         device = qml.device(device.name, wires=device_wires)
 
     def compiled():
@@ -178,4 +253,23 @@ def _qnode(original: Any, ops: list[Any], measurements: list[Any], device_wires:
             return qml.apply(measurements[0])
         return tuple(qml.apply(m) for m in measurements)
 
-    return qml.QNode(compiled, device, interface=original.interface, diff_method=original.diff_method)
+    if hasattr(original, "update"):
+        with warnings.catch_warnings():
+            # Device-level shots moved to the QNode on purpose (see above).
+            warnings.filterwarnings("ignore", message="The device's shots value does not match")
+            return original.update(func=compiled, device=device, **updates)
+    return qml.QNode(  # PennyLane < 0.39
+        compiled, device, interface=original.interface, diff_method=original.diff_method
+    )
+
+
+def _covers(device: Any, n: int) -> bool:
+    """True if ``device`` can run circuits on wires ``0..n-1`` as it is."""
+    wires = getattr(device, "wires", None)
+    if wires is None:  # a device without fixed wires takes any wire labels
+        return True
+    return all(i in wires for i in range(n))
+
+
+def _finite(shots: Any) -> bool:
+    return shots is not None and getattr(shots, "total_shots", None) is not None

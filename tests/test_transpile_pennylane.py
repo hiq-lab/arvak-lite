@@ -217,3 +217,147 @@ def test_mid_circuit_measurement_rejected():
     dev = qml.device("default.qubit", wires=2)
     with pytest.raises(ValueError, match="mid-circuit"):
         transpile(qml.QNode(body, dev))
+
+
+# ---------------------------------------------------------------------------
+# On-device compiles: wire-less measurements and QNode settings
+# ---------------------------------------------------------------------------
+
+def _bell_like_ops():
+    return [qml.Hadamard(0), qml.CNOT([0, 2]), qml.RY(0.7, 1), qml.CNOT([2, 1])]
+
+
+@pytest.mark.parametrize("level", LEVELS)
+@pytest.mark.parametrize("topology", ["linear5", "garnet20"])
+def test_wireless_probs_on_device_keep_logical_shape(topology, level):
+    tape = qml.tape.QuantumScript(_bell_like_ops(), [qml.probs()])
+    out = transpile(tape, coupling_map=TOPOLOGIES[topology], optimization_level=level)
+    want = np.asarray(qml.execute([tape], qml.device("default.qubit"))[0])
+    got = np.asarray(qml.execute([out], qml.device("default.qubit"))[0])
+    assert got.shape == want.shape == (8,)
+    np.testing.assert_allclose(got, want, atol=1e-6)
+
+
+@pytest.mark.parametrize("measure", ["counts", "sample"])
+def test_wireless_counts_and_samples_on_device(measure):
+    ops = [qml.PauliX(0), qml.CNOT([0, 2]), qml.PauliX(1)]  # deterministic |111>... wire 1 too
+    mp = qml.counts() if measure == "counts" else qml.sample()
+    tape = qml.tape.QuantumScript(ops, [mp], shots=40)
+    out = transpile(tape, coupling_map=TOPOLOGIES["garnet20"], optimization_level=1)
+    want = qml.execute([tape], qml.device("default.qubit"))[0]
+    got = qml.execute([out], qml.device("default.qubit"))[0]
+    if measure == "counts":
+        assert dict(got) == dict(want) == {"111": 40}
+    else:
+        assert np.asarray(got).shape == np.asarray(want).shape == (40, 3)
+        np.testing.assert_array_equal(got, want)
+
+
+def test_wireless_probs_qnode_on_device():
+    dev = qml.device("default.qubit", wires=3)
+
+    @qml.qnode(dev)
+    def circuit():
+        for op in _bell_like_ops():
+            qml.apply(op)
+        return qml.probs()
+
+    out = transpile(circuit, coupling_map=TOPOLOGIES["linear5"])
+    got, want = np.asarray(out()), np.asarray(circuit())
+    assert got.shape == want.shape == (8,)
+    np.testing.assert_allclose(got, want, atol=1e-6)
+
+
+def test_wireless_state_on_device_is_rejected():
+    tape = qml.tape.QuantumScript(_bell_like_ops(), [qml.state()])
+    with pytest.raises(ValueError, match="StateMP"):
+        transpile(tape, coupling_map=TOPOLOGIES["linear5"])
+
+
+def test_shot_based_qnode_on_device_keeps_qnode_shots():
+    dev = qml.device("default.qubit", wires=3)
+
+    @qml.qnode(dev, shots=30)
+    def circuit():
+        qml.PauliX(0)
+        qml.CNOT([0, 2])
+        return qml.counts(wires=[0, 1, 2])
+
+    out = transpile(circuit, coupling_map=TOPOLOGIES["garnet20"])
+    assert out.shots == circuit.shots
+    assert dict(out()) == dict(circuit()) == {"101": 30}
+
+
+def test_shot_based_qnode_on_device_keeps_device_shots():
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # device-level shots are deprecated in PennyLane
+        dev = qml.device("default.qubit", wires=3, shots=25)
+
+    @qml.qnode(dev)
+    def circuit():
+        qml.PauliX(1)
+        return qml.sample(wires=[0, 1, 2])
+
+    out = transpile(circuit, coupling_map=TOPOLOGIES["linear5"])
+    got = np.asarray(out())
+    assert got.shape == (25, 3)
+    np.testing.assert_array_equal(got, np.asarray(circuit()))
+
+
+def test_qnode_on_device_keeps_diff_method_and_gradient_kwargs():
+    dev = qml.device("default.qubit", wires=2)
+
+    @qml.qnode(dev, diff_method="parameter-shift", gradient_kwargs={"shifts": [(0.3,)]})
+    def circuit():
+        qml.RX(0.4, 0)
+        qml.CNOT([0, 1])
+        return qml.expval(qml.PauliZ(1))
+
+    out = transpile(circuit, coupling_map=TOPOLOGIES["linear5"])
+    assert out.diff_method == "parameter-shift"
+    assert out.gradient_kwargs == circuit.gradient_kwargs
+    assert out() == pytest.approx(circuit(), abs=1e-6)
+
+
+def test_device_without_fixed_wires_is_reused_on_device():
+    dev = qml.device("default.qubit", seed=11)
+
+    @qml.qnode(dev, shots=20)
+    def circuit():
+        qml.Hadamard(0)
+        qml.CNOT([0, 1])
+        return qml.sample(wires=[0, 1])
+
+    out = transpile(circuit, coupling_map=TOPOLOGIES["linear5"])
+    assert out.device is dev
+    samples = np.asarray(out())
+    assert samples.shape == (20, 2)
+    assert all(a == b for a, b in samples)
+
+
+@pytest.mark.parametrize("on_device", [False, True])
+def test_wireless_probs_cover_idle_device_wires(on_device):
+    dev = qml.device("default.qubit", wires=[2, 0, 1])  # wire 1 stays idle
+
+    @qml.qnode(dev)
+    def circuit():
+        qml.Hadamard(0)
+        qml.CRY(0.9, [0, 2])
+        return qml.probs()
+
+    kwargs = {"coupling_map": TOPOLOGIES["grid2x3"]} if on_device else {}
+    out = transpile(circuit, **kwargs)
+    got, want = np.asarray(out()), np.asarray(circuit())
+    assert got.shape == want.shape == (8,)
+    np.testing.assert_allclose(got, want, atol=1e-6)
+
+
+def test_wireless_probs_with_string_labels_on_device():
+    ops = [qml.Hadamard("b"), qml.CNOT(["b", "a"]), qml.RX(0.4, "c")]
+    tape = qml.tape.QuantumScript(ops, [qml.probs()])
+    out = transpile(tape, coupling_map=TOPOLOGIES["linear5"], optimization_level=2)
+    want = np.asarray(qml.execute([tape], qml.device("default.qubit"))[0])
+    got = np.asarray(qml.execute([out], qml.device("default.qubit"))[0])
+    np.testing.assert_allclose(got, want, atol=1e-6)
