@@ -22,10 +22,10 @@ from __future__ import annotations
 from collections import deque
 
 import arvak
+from qiskit.circuit.library import SwapGate
 from qiskit.dagcircuit import DAGCircuit, DAGOpNode
 from qiskit.transpiler import CouplingMap, Layout, TranspilerError
 from qiskit.transpiler.basepasses import TransformationPass
-from qiskit.circuit.library import SwapGate
 
 # TrivialLayout + SABRE; levels >= 2 would re-place qubits with DenseLayout.
 _ROUTING_LEVEL = 1
