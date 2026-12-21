@@ -3,24 +3,33 @@
     from arvak_lite import transpile
     compiled = transpile(circuit)
 
-Accepts Qiskit, Cirq, PennyLane, Pulser, raw QASM, or arvak.Circuit.
+Accepts Qiskit, Cirq, PennyLane, Qrisp, raw OpenQASM, or ``arvak.Circuit``.
 Returns the same type you gave it — compiled, optimized, ready to run.
 """
 
 from __future__ import annotations
 
 import time
+from importlib import metadata
 from typing import Any
 
 import arvak
+
+from arvak_lite._qasm import (
+    DIRECTIVES,
+    ConversionError,
+    emit_qasm3,
+    parse_arvak_qasm,
+    sink_measurements,
+)
 
 
 def transpile(
     circuit: Any,
     *,
     optimization_level: int = 3,
-    coupling_map: list[list[int]] | None = None,
-    basis_gates: list[str] | None = None,
+    coupling_map: Any = None,
+    basis_gates: Any = None,
     backend: str | None = None,
     return_metrics: bool = False,
 ) -> Any:
@@ -30,442 +39,272 @@ def transpile(
         circuit: A quantum circuit in any supported format:
             - ``qiskit.QuantumCircuit``
             - ``cirq.Circuit``
-            - ``pennylane.tape.QuantumTape`` or QNode
-            - ``pulser.Sequence`` (digital mode)
+            - ``pennylane`` ``QuantumScript``/``QuantumTape`` or ``QNode``
+            - ``qrisp.QuantumCircuit`` or ``qrisp.QuantumSession``
             - ``arvak.Circuit``
-            - ``str`` (OpenQASM 2.0 or 3.0)
+            - ``str`` (OpenQASM 3.0, or OpenQASM 2.0 with ``qelib1.inc``)
 
         optimization_level: How hard to optimize (0–3). Default 3.
-            0 = parse only, 1 = basic, 2 = standard, 3 = aggressive.
 
-        coupling_map: Device connectivity as edge list,
-            e.g. ``[[0,1], [1,2], [2,3]]``. If None, all-to-all.
+        coupling_map: Device connectivity as an edge list, e.g.
+            ``[[0, 1], [1, 2], [2, 3]]`` (also accepts a Qiskit
+            ``CouplingMap`` or an ``arvak.CouplingMap``). If None, all-to-all.
+            With a coupling map the result lives on the *physical* qubits
+            ``0..N-1`` of the device (``cirq.LineQubit(i)``, PennyLane wire
+            ``i``, Qiskit ``q[i]``). Measurement results keep their classical
+            bits; PennyLane measurement processes are moved to the physical
+            wire each logical wire ends on. The initial/final layout is not
+            reported for Qiskit outputs — use the Qiskit plugin
+            (``routing_method="arvak"``) when you need ``circuit.layout``.
 
         basis_gates: Target gate set, e.g. ``["cx", "rz", "sx", "x"]``.
 
-        backend: Non-binding backend hint, e.g. ``"ibm_torino"``.
-            Arvak may use this to select optimal compilation strategy.
+        backend: Non-binding backend hint, e.g. ``"ibm_torino"``. Currently
+            unused; reserved for target-aware compilation.
 
-        return_metrics: If True, return ``(compiled_circuit, metrics)``
-            where metrics is a dict with compilation time and gate counts.
+        return_metrics: If True, return ``(compiled_circuit, metrics)``.
 
     Returns:
-        Compiled circuit in the **same type** as the input.
-        If input was a Qiskit QuantumCircuit, output is a Qiskit QuantumCircuit.
+        Compiled circuit in the **same type** as the input. The output is
+        equivalent to the input up to a global phase.
 
-    Example::
-
-        from arvak_lite import transpile
-
-        # Qiskit
-        from qiskit import QuantumCircuit
-        qc = QuantumCircuit(2)
-        qc.h(0)
-        qc.cx(0, 1)
-        compiled = transpile(qc)
-
-        # Raw QASM
-        compiled = transpile("OPENQASM 3.0; qubit[2] q; h q[0]; cx q[0], q[1];")
-
-        # With metrics
-        compiled, metrics = transpile(qc, return_metrics=True)
-        print(f"Compiled in {metrics['time_ms']:.2f}ms, {metrics['gate_count']} gates")
+    Raises:
+        TypeError: unsupported circuit type.
+        ValueError: invalid arguments, or a circuit arvak cannot represent
+            (unbound parameters, control flow, conditionals, ...).
+        NotImplementedError: Pulser sequences (pulse-level input).
+        RuntimeError: Arvak failed to parse or compile the circuit.
     """
-    # Detect framework and convert to arvak.Circuit
-    source_type, arvak_circuit = _to_arvak(circuit)
+    del backend  # reserved
+    if (
+        isinstance(optimization_level, bool)
+        or not isinstance(optimization_level, int)
+        or not 0 <= optimization_level <= 3
+    ):
+        raise ValueError(f"optimization_level must be 0, 1, 2 or 3, got {optimization_level!r}")
 
-    # Build compilation kwargs
-    compile_kwargs: dict[str, Any] = {
-        "optimization_level": optimization_level,
-    }
-    if coupling_map is not None:
-        # arvak >= 2.0: CouplingMap(n) takes a qubit count; edge lists go
-        # through from_edge_list. Size the device to cover both the circuit
-        # and the highest edge index.
-        edges = [tuple(edge) for edge in coupling_map]
-        num_qubits = max(
-            arvak_circuit.num_qubits,
-            max(max(a, b) for a, b in edges) + 1,
-        )
-        compile_kwargs["coupling_map"] = arvak.CouplingMap.from_edge_list(num_qubits, edges)
-    if basis_gates is not None:
-        compile_kwargs["basis_gates"] = arvak.BasisGates(basis_gates)
+    source_type, arvak_circuit, context = _to_arvak(circuit)
 
-    # Compile
+    cmap = None if coupling_map is None else _coupling_map(coupling_map, arvak_circuit.num_qubits)
+    basis = None if basis_gates is None else _basis_gates(basis_gates)
+
     t0 = time.perf_counter()
-    compiled = arvak.compile(arvak_circuit, **compile_kwargs)
+    compiled = _compile(arvak_circuit, optimization_level, cmap, basis)
     t1 = time.perf_counter()
 
-    # Convert back to original framework
-    result = _from_arvak(compiled, source_type)
+    result = _from_arvak(compiled, source_type, context, on_device=coupling_map is not None)
 
     if return_metrics:
-        qasm_out = arvak.to_qasm(compiled)
-        metrics = {
-            "time_ms": (t1 - t0) * 1000,
-            "gate_count": _count_gates(qasm_out),
-            "arvak_version": getattr(arvak, "__version__", "unknown"),
-        }
-        return result, metrics
-
+        return result, _metrics(compiled, (t1 - t0) * 1000)
     return result
+
+
+def _compile(circuit: Any, level: int, cmap: Any, basis: Any) -> Any:
+    """Run arvak's pipeline.
+
+    With a coupling map, compilation runs in up to two arvak passes:
+
+    1. layout + routing (SWAPs stay explicit SWAP gates);
+    2. measurements are moved forward through the routing SWAPs that follow
+       them (:func:`sink_measurements`), so terminal measurements stay
+       terminal — Cirq keys and PennyLane wires can be reassembled, backends
+       that only accept final measurements accept the result, and simulators
+       that read measurements from the final state (arvak's ``run_sim``)
+       report the right counts;
+    3. basis translation without a coupling map, which never moves qubits.
+    """
+    if cmap is None:
+        kwargs = {} if basis is None else {"basis_gates": basis}
+        return arvak.compile(circuit, optimization_level=level, **kwargs)
+    routed = arvak.compile(circuit, coupling_map=cmap, optimization_level=level)
+    parsed = parse_arvak_qasm(arvak.to_qasm(routed))
+    routed = arvak.from_qasm(
+        emit_qasm3(parsed.num_qubits, parsed.num_clbits, sink_measurements(parsed.ops))
+    )
+    if basis is None:
+        return routed
+    return arvak.compile(routed, basis_gates=basis, optimization_level=level)
+
+
+# ---------------------------------------------------------------------------
+# Arguments
+# ---------------------------------------------------------------------------
+
+def _coupling_map(coupling_map: Any, circuit_width: int) -> Any:
+    if isinstance(coupling_map, arvak.CouplingMap):
+        device_width = coupling_map.num_qubits
+        cmap = coupling_map
+    else:
+        raw = coupling_map.get_edges() if hasattr(coupling_map, "get_edges") else coupling_map
+        edges: list[tuple[int, int]] = []
+        for edge in raw:
+            pair = tuple(edge)
+            if len(pair) != 2 or not all(
+                isinstance(q, int) and not isinstance(q, bool) and q >= 0 for q in pair
+            ):
+                raise ValueError(
+                    f"coupling map edges must be pairs of qubit indices >= 0, got {edge!r}"
+                )
+            edges.append((int(pair[0]), int(pair[1])))
+        if not edges:
+            raise ValueError("coupling map has no edges")
+        device_width = max(max(a, b) for a, b in edges) + 1
+        # Every index is < device_width by construction: an out-of-range edge
+        # aborts arvak's native module instead of raising.
+        cmap = arvak.CouplingMap.from_edge_list(device_width, edges)
+    if circuit_width > device_width:
+        raise ValueError(
+            f"circuit has {circuit_width} qubits but the coupling map only {device_width}"
+        )
+    return cmap
+
+
+def _basis_gates(basis_gates: Any) -> Any:
+    if isinstance(basis_gates, arvak.BasisGates):
+        return basis_gates
+    if isinstance(basis_gates, str) or not all(isinstance(g, str) for g in basis_gates):
+        raise ValueError("basis_gates must be a list of gate names")
+    return arvak.BasisGates(list(basis_gates))
+
+
+def _metrics(compiled: Any, time_ms: float) -> dict[str, Any]:
+    parsed = parse_arvak_qasm(arvak.to_qasm(compiled))
+    gates = [op for op in parsed.ops if op.name not in DIRECTIVES]
+    counts: dict[str, int] = {}
+    for op in parsed.ops:
+        counts[op.name] = counts.get(op.name, 0) + 1
+    return {
+        "time_ms": time_ms,
+        "gate_count": len(gates),
+        "two_qubit_gate_count": sum(1 for op in gates if len(op.qubits) == 2),
+        "depth": compiled.depth(),
+        "num_qubits": parsed.num_qubits,
+        "ops": counts,
+        "arvak_version": arvak_version(),
+    }
+
+
+def arvak_version() -> str:
+    """Installed arvak version (``arvak.__version__`` is not set by arvak 2.x)."""
+    version = getattr(arvak, "__version__", None)
+    if version:
+        return str(version)
+    try:
+        return metadata.version("arvak")
+    except metadata.PackageNotFoundError:
+        return "unknown"
 
 
 # ---------------------------------------------------------------------------
 # Framework detection and conversion
 # ---------------------------------------------------------------------------
 
-def _to_arvak(circuit: Any) -> tuple[str, arvak.Circuit]:
-    """Convert any supported circuit to arvak.Circuit.
+def _to_arvak(circuit: Any) -> tuple[str, Any, Any]:
+    """Convert any supported circuit to ``arvak.Circuit``.
 
-    Returns (source_type, arvak_circuit).
+    Returns ``(source_type, arvak_circuit, context)``; the context carries
+    what the reverse conversion needs (original bits, measurement keys, ...).
     """
-    # Already an arvak.Circuit
     if isinstance(circuit, arvak.Circuit):
-        return "arvak", circuit
+        return "arvak", circuit, None
 
-    # Raw QASM string
     if isinstance(circuit, str):
-        return "qasm", arvak.from_qasm(circuit)
+        return "qasm", _from_qasm_text(circuit), None
 
-    type_name = _type_path(circuit)
+    framework = _framework(circuit)
 
-    # Qiskit
-    if "qiskit" in type_name:
-        return "qiskit", _from_qiskit(circuit)
+    if framework == "qiskit":
+        from arvak_lite import _qiskit
 
-    # Cirq
-    if "cirq" in type_name:
-        return "cirq", _from_cirq(circuit)
+        return "qiskit", _qiskit.to_arvak(circuit), circuit
 
-    # PennyLane
-    if "pennylane" in type_name:
-        return "pennylane", _from_pennylane(circuit)
+    if framework == "cirq":
+        from arvak_lite import _cirq
 
-    # Pulser
-    if "pulser" in type_name:
-        return "pulser", _from_pulser(circuit)
+        converted, cirq_context = _cirq.to_arvak(circuit)
+        return "cirq", converted, cirq_context
 
-    # Qrisp
-    if "qrisp" in type_name:
-        return "qrisp", _from_qrisp(circuit)
+    if framework == "pennylane":
+        from arvak_lite import _pennylane
+
+        converted, pl_context = _pennylane.to_arvak(circuit)
+        return "pennylane", converted, pl_context
+
+    if framework == "qrisp":
+        from arvak_lite import _qrisp
+
+        converted, original = _qrisp.to_arvak(circuit)
+        return "qrisp", converted, original
+
+    if framework == "pulser":
+        raise NotImplementedError(
+            "Pulser sequences are pulse-level programs; arvak-lite compiles gate "
+            "circuits. Compile the gate circuit first, then build the Pulser "
+            "sequence from it (arvak.get_integration('pulser'))."
+        )
 
     raise TypeError(
         f"Unsupported circuit type: {type(circuit).__name__}. "
         "Supported: qiskit.QuantumCircuit, cirq.Circuit, pennylane QNode/tape, "
-        "pulser.Sequence, qrisp.QuantumCircuit, arvak.Circuit, or QASM string."
+        "qrisp.QuantumCircuit/QuantumSession, arvak.Circuit, or QASM string."
     )
 
 
-def _from_arvak(compiled: arvak.Circuit, source_type: str) -> Any:
-    """Convert compiled arvak.Circuit back to the original framework."""
+def _from_qasm_text(text: str) -> Any:
+    from arvak_lite._qasm import inline_custom_gates, qasm2_to_arvak_qasm3
+
+    if text.lstrip().startswith("OPENQASM 2") or "qelib1.inc" in text:
+        return arvak.from_qasm(qasm2_to_arvak_qasm3(text))
+    return arvak.from_qasm(inline_custom_gates(text))
+
+
+def _from_arvak(compiled: Any, source_type: str, context: Any, on_device: bool) -> Any:
+    """Convert compiled ``arvak.Circuit`` back to the original framework."""
     if source_type == "arvak":
         return compiled
-
     if source_type == "qasm":
         return arvak.to_qasm(compiled)
 
+    parsed = parse_arvak_qasm(arvak.to_qasm(compiled))
     if source_type == "qiskit":
-        return _to_qiskit(compiled)
+        from arvak_lite import _qiskit
 
+        return _qiskit.from_arvak(parsed, context, on_device)
     if source_type == "cirq":
-        return _to_cirq(compiled)
+        from arvak_lite import _cirq
 
+        return _cirq.from_arvak(parsed, context, on_device)
     if source_type == "pennylane":
-        return _to_pennylane(compiled)
+        from arvak_lite import _pennylane
 
-    if source_type == "pulser":
-        # Pulser round-trip not yet supported — return QASM
-        return arvak.to_qasm(compiled)
-
+        return _pennylane.from_arvak(parsed, context, on_device)
     if source_type == "qrisp":
-        return _to_qrisp(compiled)
+        from arvak_lite import _qrisp
 
-    return arvak.to_qasm(compiled)
-
-
-# ---------------------------------------------------------------------------
-# Qiskit
-# ---------------------------------------------------------------------------
-
-def _from_qiskit(circuit: Any) -> arvak.Circuit:
-    """Qiskit QuantumCircuit → arvak.Circuit."""
-    try:
-        integration = arvak.get_integration("qiskit")
-        return integration.to_arvak(circuit)
-    except (ImportError, ValueError):
-        # Fallback: export QASM from Qiskit, parse with Arvak
-        try:
-            from qiskit.qasm3 import dumps
-            return arvak.from_qasm(dumps(circuit))
-        except ImportError:
-            from qiskit import qasm2
-            return arvak.from_qasm(circuit.qasm())
-
-
-def _to_qiskit(compiled: arvak.Circuit) -> Any:
-    """arvak.Circuit → Qiskit QuantumCircuit."""
-    try:
-        integration = arvak.get_integration("qiskit")
-        return integration.from_arvak(compiled)
-    except (ImportError, ValueError):
-        from qiskit.qasm3 import loads
-        return loads(arvak.to_qasm(compiled))
-
-
-# ---------------------------------------------------------------------------
-# Cirq
-# ---------------------------------------------------------------------------
-
-def _from_cirq(circuit: Any) -> arvak.Circuit:
-    """Cirq Circuit → arvak.Circuit."""
-    try:
-        integration = arvak.get_integration("cirq")
-        return integration.to_arvak(circuit)
-    except (ImportError, ValueError):
-        from cirq.contrib.qasm_import import circuit_from_qasm
-        # Cirq → QASM2 → Arvak
-        qasm = circuit.to_qasm()
-        return arvak.from_qasm(qasm)
-
-
-def _to_cirq(compiled: arvak.Circuit) -> Any:
-    """arvak.Circuit → Cirq Circuit."""
-    try:
-        integration = arvak.get_integration("cirq")
-        return integration.from_arvak(compiled)
-    except (ImportError, ValueError):
-        from cirq.contrib.qasm_import import circuit_from_qasm
-        return circuit_from_qasm(arvak.to_qasm(compiled))
-
-
-# ---------------------------------------------------------------------------
-# PennyLane
-# ---------------------------------------------------------------------------
-
-def _from_pennylane(circuit: Any) -> arvak.Circuit:
-    """PennyLane tape/QNode → arvak.Circuit."""
-    try:
-        integration = arvak.get_integration("pennylane")
-        return integration.to_arvak(circuit)
-    except (ImportError, ValueError):
-        raise TypeError(
-            "PennyLane conversion requires arvak[pennylane]. "
-            "Install with: pip install arvak[pennylane]"
-        )
-
-
-def _to_pennylane(compiled: arvak.Circuit) -> Any:
-    """arvak.Circuit → PennyLane tape."""
-    try:
-        integration = arvak.get_integration("pennylane")
-        return integration.from_arvak(compiled)
-    except (ImportError, ValueError):
-        # Fallback: return QASM
-        return arvak.to_qasm(compiled)
-
-
-# ---------------------------------------------------------------------------
-# Pulser (Pasqal)
-# ---------------------------------------------------------------------------
-
-def _from_pulser(circuit: Any) -> arvak.Circuit:
-    """Pulser Sequence → arvak.Circuit (digital mode only)."""
-    # Pulser digital mode exports to abstract gate sequences
-    # For now: extract gate operations and build arvak.Circuit
-    try:
-        # Pulser sequences in digital mode can export to QASM-like ops
-        if hasattr(circuit, "to_abstract_repr"):
-            import json
-            abstract = json.loads(circuit.to_abstract_repr())
-            n_qubits = len(abstract.get("register", []))
-            qc = arvak.Circuit("pulser_import", num_qubits=max(n_qubits, 1))
-            # TODO: map Pulser digital ops to arvak gates
-            return qc
-    except Exception:
-        pass
-
-    raise TypeError(
-        "Pulser conversion currently requires digital mode sequences. "
-        "Analog pulse sequences are not yet supported."
-    )
-
-
-# ---------------------------------------------------------------------------
-# Qrisp
-# ---------------------------------------------------------------------------
-
-def _from_qrisp(circuit: Any) -> arvak.Circuit:
-    """Qrisp QuantumCircuit/QuantumSession → arvak.Circuit via QASM."""
-    try:
-        from qrisp import QuantumSession
-        if isinstance(circuit, QuantumSession):
-            circuit = circuit.compile()
-    except ImportError:
-        pass
-
-    # Qrisp exports QASM 2.0 — convert to 3.0 for Arvak's parser
-    try:
-        integration = arvak.get_integration("qrisp")
-        return integration.to_arvak(circuit)
-    except (ImportError, ValueError):
-        qasm2 = circuit.qasm()
-        qasm3 = _qasm2_to_qasm3(qasm2)
-        return arvak.from_qasm(qasm3)
-
-
-def _to_qrisp(compiled: arvak.Circuit) -> Any:
-    """arvak.Circuit → Qrisp QuantumCircuit via QASM."""
-    try:
-        integration = arvak.get_integration("qrisp")
-        return integration.from_arvak(compiled)
-    except (ImportError, ValueError):
-        from qrisp import QuantumCircuit as QrispCircuit
-        qasm3 = arvak.to_qasm(compiled)
-        qasm2 = _qasm3_to_qasm2(qasm3)
-        return QrispCircuit.from_qasm_str(qasm2)
-
-
-def _qasm2_to_qasm3(qasm2: str) -> str:
-    """Minimal QASM 2.0 → 3.0 conversion for Arvak's parser."""
-    lines = []
-    for line in qasm2.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("OPENQASM 2"):
-            lines.append("OPENQASM 3.0;")
-            continue
-        if stripped.startswith("include") and "qelib1" in stripped:
-            lines.append('include "stdgates.inc";')
-            continue
-        if stripped.startswith("qreg "):
-            # qreg q[2]; → qubit[2] q;
-            name = stripped.split()[1].split("[")[0]
-            size = stripped.split("[")[1].split("]")[0]
-            lines.append(f"qubit[{size}] {name};")
-            continue
-        if stripped.startswith("creg "):
-            name = stripped.split()[1].split("[")[0]
-            size = stripped.split("[")[1].split("]")[0]
-            lines.append(f"bit[{size}] {name};")
-            continue
-        lines.append(line)
-    return "\n".join(lines)
-
-
-def _qasm3_to_qasm2(qasm3: str) -> str:
-    """Minimal QASM 3.0 → 2.0 conversion for Qrisp's parser."""
-    lines = []
-    for line in qasm3.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("OPENQASM 3"):
-            lines.append("OPENQASM 2.0;")
-            continue
-        if stripped.startswith("include") and "stdgates" in stripped:
-            lines.append('include "qelib1.inc";')
-            continue
-        if stripped.startswith("qubit["):
-            size = stripped.split("[")[1].split("]")[0]
-            name = stripped.rstrip(";").split()[-1].rstrip(";")
-            lines.append(f"qreg {name}[{size}];")
-            continue
-        if stripped.startswith("bit["):
-            size = stripped.split("[")[1].split("]")[0]
-            name = stripped.rstrip(";").split()[-1].rstrip(";")
-            lines.append(f"creg {name}[{size}];")
-            continue
-        # Skip QASM3-style measure assignments: c[0] = measure q[0];
-        if "= measure" in stripped:
-            parts = stripped.split("=")
-            creg = parts[0].strip()
-            qreg = parts[1].replace("measure", "").strip().rstrip(";")
-            lines.append(f"measure {qreg} -> {creg};")
-            continue
-        lines.append(line)
-    return "\n".join(lines)
+        return _qrisp.from_arvak(parsed, context, on_device)
+    raise ConversionError(f"unknown source type {source_type!r}")
 
 
 # ---------------------------------------------------------------------------
 # Utilities
 # ---------------------------------------------------------------------------
 
-def _type_path(obj: Any) -> str:
-    """Get fully qualified type name, lowercased."""
-    return (type(obj).__module__ + "." + type(obj).__qualname__).lower()
+_FRAMEWORKS = ("qiskit", "cirq", "pennylane", "qrisp", "pulser")
+
+
+def _framework(obj: Any) -> str | None:
+    """Top-level package of ``obj``'s class or of one of its bases."""
+    for cls in type(obj).__mro__:
+        package = cls.__module__.split(".")[0].lower()
+        if package == "cirq_google" or package.startswith("cirq_"):
+            package = "cirq"
+        if package in _FRAMEWORKS:
+            return package
+    return None
 
 
 def _to_pyquil(compiled: Any) -> Any:
-    """arvak.Circuit → pyquil.Program with standard 'ro' register.
+    """Kept for callers of arvak-lite 0.1; see :func:`arvak_lite._pyquil.to_pyquil`."""
+    from arvak_lite._pyquil import to_pyquil
 
-    qBraid's transpile(circuit, 'pyquil') creates separate DECLARE per
-    classical bit (m0, m1, ...) which Rigetti QVM rejects. We build the
-    Program manually with a single 'ro' register.
-    """
-    from pyquil import Program
-    from pyquil.gates import H, CNOT, CZ, X, Y, Z, S, T, RX, RY, RZ, MEASURE
-    from pyquil.quilbase import Declare
-
-    qasm = arvak.to_qasm(compiled)
-    ops = _parse_qasm_ops(qasm)
-    n_qubits = _count_qubits_from_ops(qasm, ops)
-
-    p = Program()
-    ro = p.declare("ro", "BIT", n_qubits)
-
-    gate_map = {
-        "h": H, "x": X, "y": Y, "z": Z, "s": S, "t": T,
-        "cx": CNOT, "cnot": CNOT, "cz": CZ,
-    }
-
-    for gate_name, qubits in ops:
-        if gate_name in gate_map:
-            p += gate_map[gate_name](*qubits)
-
-    for i in range(n_qubits):
-        p += MEASURE(i, ro[i])
-
-    return p
-
-
-def _parse_qasm_ops(qasm: str) -> list[tuple[str, list[int]]]:
-    """Extract gate operations from QASM as (name, [qubit_indices])."""
-    import re
-    ops: list[tuple[str, list[int]]] = []
-    for line in qasm.splitlines():
-        line = line.strip().rstrip(";")
-        if not line or line.startswith(("//", "OPENQASM", "include")):
-            continue
-        if line.startswith(("qubit", "bit", "creg", "qreg", "measure")):
-            continue
-        if "= measure" in line:
-            continue
-        match = re.match(r"(\w+)(?:\([^)]*\))?\s+(.+)", line)
-        if match:
-            gate = match.group(1).lower()
-            qubit_str = match.group(2)
-            qubit_indices = [int(x) for x in re.findall(r"q\[(\d+)\]", qubit_str)]
-            if qubit_indices:
-                ops.append((gate, qubit_indices))
-    return ops
-
-
-def _count_qubits_from_ops(qasm: str, ops: list) -> int:
-    """Determine qubit count from QASM or operations."""
-    for line in qasm.splitlines():
-        line = line.strip()
-        if line.startswith("qubit["):
-            return int(line.split("[")[1].split("]")[0])
-    if ops:
-        return max(q for _, qubits in ops for q in qubits) + 1
-    return 1
-
-
-def _count_gates(qasm: str) -> int:
-    """Quick gate count from QASM string."""
-    count = 0
-    for line in qasm.splitlines():
-        line = line.strip()
-        if not line or line.startswith("//") or line.startswith("OPENQASM") or line.startswith("include") or line.startswith("qubit") or line.startswith("bit") or line.startswith("creg") or line.startswith("qreg"):
-            continue
-        if "q[" in line or "q " in line:
-            count += 1
-    return count
+    return to_pyquil(compiled)
