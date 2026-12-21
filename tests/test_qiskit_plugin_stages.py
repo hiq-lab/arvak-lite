@@ -137,3 +137,27 @@ def test_no_coupling_map_all_stages():
     out = transpile(qc, basis_gates=BASIS, **STAGES["all"])
     assert set(out.count_ops()) <= set(BASIS)
     assert _layout_equiv(out, qc)
+
+
+@pytest.mark.parametrize("level", [0, 1, 2, 3])
+@pytest.mark.parametrize("stage", sorted(STAGES))
+@pytest.mark.parametrize("basis", [["cx", "rz", "sx", "x"], ["ecr", "rz", "sx", "x"]],
+                         ids=["cx", "ecr"])
+def test_directed_coupling_map_is_respected(basis, stage, level):
+    """On a directed device every 2q gate must follow an allowed direction.
+
+    Arvak's router accepts either direction of an edge; Qiskit's preset
+    pass manager fixes directions after the plugin stages (GateDirection).
+    """
+    directed = CouplingMap([list(e) for e in TOPOLOGIES["linear5"]])  # 0->1->2->3->4 only
+    allowed = {tuple(e) for e in directed.get_edges()}
+    for seed in range(2):
+        qc = _random_circuit(800 + seed, n=4, depth=16)
+        out = transpile(qc, coupling_map=directed, basis_gates=basis,
+                        optimization_level=level, seed_transpiler=seed, **STAGES[stage])
+        for inst in out.data:
+            if inst.operation.num_qubits == 2 and inst.operation.name != "barrier":
+                pair = tuple(out.find_bit(q).index for q in inst.qubits)
+                assert pair in allowed, (inst.operation.name, pair)
+        assert set(out.count_ops()) <= set(basis) | {"barrier"}, out.count_ops()
+        assert _layout_equiv(out, qc), f"seed={seed}"

@@ -14,9 +14,10 @@ import random
 import numpy as np
 import pytest
 
-# Arvak's 1q resynthesis leaves residual rotations of ~4e-8 rad where an exact
-# identity would do (H·H -> ry(4.2e-8)); errors from real bugs are O(0.1).
-ATOL = 1e-6
+# Exact-gate oracles. Arvak >= 3.0 resynthesises identity products exactly
+# (2.x left H·H -> ry(4.2e-8)), so only float round-off remains; errors from
+# real bugs are O(0.1).
+ATOL = 1e-8
 LEVELS = [0, 1, 2, 3]
 
 
