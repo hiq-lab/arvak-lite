@@ -99,7 +99,14 @@ transpile(
 Compiled circuits are equivalent to the input up to a global phase. Gates Arvak
 does not have natively (`u1`, `cu3`, `rzx`, `mcx`, `unitary`, custom gates, ...)
 are expanded through the framework's own definitions first. Unbound
-parameters, control flow and classically conditioned gates raise `ValueError`.
+parameters raise `ValueError`.
+
+Dynamic circuits (classical feed-forward, arvak >= 3.0) pass through: Qiskit
+`if_test` with a bit, register or simple `expr` condition, Cirq
+`with_classical_controls` (`KeyCondition`, or `SympyCondition` comparing one
+key with an integer), and PennyLane mid-circuit measurements with `qml.cond`
+(up to 4 measurements per condition). Loops, `switch`, other expressions and
+`postselect` raise `ValueError`.
 
 ### Compiling for a device (`coupling_map`)
 

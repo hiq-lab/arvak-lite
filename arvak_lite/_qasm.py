@@ -14,6 +14,11 @@ boundaries:
 
 :func:`lower` rewrites gates a target framework does not have into gates it
 does, using exact identities (equal up to global phase at most).
+
+Classical feed-forward (Arvak >= 3.0 ``if (...) { ... } else { ... }``) is an
+:class:`Op` named ``"if_else"`` carrying a condition ``(clbits, value)``
+(``clbits`` LSB-first; one clbit with value 0/1 is a bit condition) and the
+two branch bodies. Every helper here recurses into the bodies.
 """
 
 from __future__ import annotations
@@ -24,6 +29,7 @@ import operator
 import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from typing import Any
 
 # Gates Arvak's QASM 3 parser understands (name as written in QASM).
 ARVAK_GATES = frozenset({
@@ -41,14 +47,59 @@ class ConversionError(ValueError):
     """A circuit cannot be represented across the Arvak boundary."""
 
 
+IF_ELSE = "if_else"
+
+
 @dataclass(frozen=True)
 class Op:
-    """One operation of a flat, index-addressed circuit."""
+    """One operation of a flat, index-addressed circuit.
+
+    A feed-forward block has ``name == "if_else"``, ``condition = (clbits,
+    value)`` and the bodies ``true_ops`` / ``false_ops``; its ``qubits`` are
+    the sorted union of the qubits its bodies use. Build it with
+    :func:`if_else`.
+    """
 
     name: str
     params: tuple[float, ...]
     qubits: tuple[int, ...]
     clbits: tuple[int, ...] = ()
+    condition: tuple[tuple[int, ...], int] | None = None
+    true_ops: tuple[Op, ...] = ()
+    false_ops: tuple[Op, ...] = ()
+
+    @property
+    def is_block(self) -> bool:
+        return self.name == IF_ELSE
+
+
+def if_else(condition: tuple[Any, int], true_ops: Iterable[Op], false_ops: Iterable[Op] = ()) -> Op:
+    """A feed-forward block; ``condition`` is ``(clbit or clbits LSB-first, value)``."""
+    clbits, value = condition
+    if isinstance(clbits, int):
+        clbits = (clbits,)
+    clbits = tuple(int(c) for c in clbits)
+    value = int(value)
+    if not clbits or len(set(clbits)) != len(clbits):
+        raise ConversionError(f"invalid condition clbits {clbits!r}")
+    if not 0 <= value < (1 << len(clbits)):
+        raise ConversionError(f"condition value {value} does not fit {len(clbits)} clbit(s)")
+    true_ops, false_ops = tuple(true_ops), tuple(false_ops)
+    qubits = tuple(sorted({q for op in true_ops + false_ops for q in op.qubits}))
+    return Op(IF_ELSE, (), qubits, (), (clbits, value), true_ops, false_ops)
+
+
+def walk(ops: Iterable[Op]) -> Iterable[Op]:
+    """Every op, descending into block bodies (a block before its bodies)."""
+    for op in ops:
+        yield op
+        if op.is_block:
+            yield from walk(op.true_ops)
+            yield from walk(op.false_ops)
+
+
+def has_blocks(ops: Iterable[Op]) -> bool:
+    return any(op.is_block for op in ops)
 
 
 @dataclass(frozen=True)
@@ -123,25 +174,73 @@ _GATE_CALL = re.compile(r"^([A-Za-z_]\w*)\s*(?:\((.*)\))?\s+(.+)$")
 _DELAY = re.compile(r"^delay\[(\d+)dt\]\s+(.+)$")
 
 
-def _statements(text: str) -> Iterable[str]:
-    """Yield ``;``-terminated statements, skipping comments and gate bodies."""
+def _statements(text: str) -> list[str]:
+    """Top-level statements, comments and gate bodies removed.
+
+    An ``if (...) { ... }`` block is one statement (its ``else { ... }`` the
+    next); braces inside ``[...]`` (``let x = c[{0, 2}];``) do not open blocks.
+    """
     text = re.sub(r"//[^\n]*", "", text)
     text = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
     # Gate definitions are documentation for other consumers; Arvak's gate
     # names are interpreted by name below.
     text = re.sub(r"\bgate\b[^{;]*\{[^}]*\}", "", text)
-    for stmt in text.split(";"):
-        stmt = " ".join(stmt.split())
-        if stmt:
-            yield stmt
+    out: list[str] = []
+    buf: list[str] = []
+    depth = bracket = 0
+    for ch in text:
+        if ch == ";" and depth == 0:
+            stmt = " ".join("".join(buf).split())
+            if stmt:
+                out.append(stmt)
+            buf = []
+            continue
+        buf.append(ch)
+        if ch == "[":
+            bracket += 1
+        elif ch == "]":
+            bracket -= 1
+        elif ch == "{" and bracket == 0:
+            depth += 1
+        elif ch == "}" and bracket == 0:
+            depth -= 1
+            if depth == 0:
+                out.append(" ".join("".join(buf).split()))
+                buf = []
+    rest = " ".join("".join(buf).split())
+    if rest:
+        out.append(rest)
+    return out
+
+
+_LET = re.compile(r"^let\s+(\w+)\s*=\s*(\w+)\[\s*\{([\d\s,]+)\}\s*\]$")
+_LET_SLICE = re.compile(r"^let\s+(\w+)\s*=\s*(\w+)\[\s*(\d+)\s*:\s*(\d+)\s*\]$")
+_SLICE = re.compile(r"^(\w+)\[(\d+):(\d+)\]$")
+
+
+def _match_paren(s: str, start: int) -> int:
+    depth = 0
+    for i in range(start, len(s)):
+        depth += s[i] == "("
+        depth -= s[i] == ")"
+        if depth == 0:
+            return i
+    raise ValueError(f"unbalanced parentheses in arvak output: {s[:80]!r}")
+
+
+def _branch(text: str) -> str:
+    text = text.strip()
+    if text.startswith("{") and text.endswith("}"):
+        return text[1:-1]
+    return text
 
 
 def parse_arvak_qasm(text: str) -> ParsedCircuit:
     """Parse ``arvak.to_qasm`` output into index-addressed operations."""
     qregs: dict[str, int] = {}
-    cregs: dict[str, int] = {}
-    num_qubits = num_clbits = 0
-    ops: list[Op] = []
+    cregs: dict[str, tuple[int, int]] = {}
+    aliases: dict[str, tuple[int, ...]] = {}
+    counts = [0, 0]  # qubits, clbits
 
     def qubit(tok: str) -> int:
         m = _BIT.match(tok.strip())
@@ -153,35 +252,86 @@ def parse_arvak_qasm(text: str) -> ParsedCircuit:
         m = _BIT.match(tok.strip())
         if not m or m.group(1) not in cregs:
             raise ValueError(f"unexpected clbit operand in arvak output: {tok!r}")
-        return cregs[m.group(1)] + int(m.group(2))
+        return cregs[m.group(1)][0] + int(m.group(2))
 
-    for stmt in _statements(text):
+    def clbits(tok: str) -> tuple[int, ...]:
+        tok = tok.strip()
+        if tok in aliases:
+            return aliases[tok]
+        if tok in cregs:
+            off, size = cregs[tok]
+            return tuple(range(off, off + size))
+        if m := _SLICE.match(tok):
+            off = cregs[m.group(1)][0] if m.group(1) in cregs else None
+            if off is None:
+                raise ValueError(f"unexpected clbit operand in arvak output: {tok!r}")
+            return tuple(range(off + int(m.group(2)), off + int(m.group(3)) + 1))
+        return (clbit(tok),)
+
+    def condition(text: str) -> tuple[tuple[int, ...], int]:
+        c = text.strip()
+        if "==" in c:
+            lhs, _, rhs = c.partition("==")
+            return clbits(lhs), int(rhs.strip())
+        if c.startswith("!"):
+            return clbits(c[1:]), 0
+        return clbits(c), 1
+
+    def block(stmts: list[str]) -> list[Op]:
+        ops: list[Op] = []
+        i = 0
+        while i < len(stmts):
+            stmt = stmts[i]
+            i += 1
+            if re.match(r"^if\s*\(", stmt):
+                start = stmt.index("(")
+                end = _match_paren(stmt, start)
+                cond = condition(stmt[start + 1:end])
+                true_ops = block(_statements(_branch(stmt[end + 1:])))
+                false_ops: list[Op] = []
+                if i < len(stmts) and re.match(r"^else\b", stmts[i]):
+                    false_ops = block(_statements(_branch(stmts[i][4:])))
+                    i += 1
+                ops.append(if_else(cond, true_ops, false_ops))
+                continue
+            statement(stmt, ops)
+        return ops
+
+    def statement(stmt: str, ops: list[Op]) -> None:
         if stmt.startswith(("OPENQASM", "include")):
-            continue
+            return
         if m := _DECL.match(stmt):
             kind, size, name = m.group(1), int(m.group(2)), m.group(3)
             if kind == "qubit":
-                qregs[name] = num_qubits
-                num_qubits += size
+                qregs[name] = counts[0]
+                counts[0] += size
             else:
-                cregs[name] = num_clbits
-                num_clbits += size
-            continue
+                cregs[name] = (counts[1], size)
+                counts[1] += size
+            return
+        if m := _LET.match(stmt):
+            off = cregs[m.group(2)][0]
+            aliases[m.group(1)] = tuple(off + int(x) for x in m.group(3).split(","))
+            return
+        if m := _LET_SLICE.match(stmt):
+            off = cregs[m.group(2)][0]
+            aliases[m.group(1)] = tuple(range(off + int(m.group(3)), off + int(m.group(4)) + 1))
+            return
         if "= measure" in stmt:
             target, _, source = stmt.partition("=")
             ops.append(Op("measure", (), (qubit(source.replace("measure", "", 1)),),
                           (clbit(target),)))
-            continue
+            return
         if stmt == "barrier":
-            ops.append(Op("barrier", (), tuple(range(num_qubits))))
-            continue
+            ops.append(Op("barrier", (), tuple(range(counts[0]))))
+            return
         if m := _DELAY.match(stmt):
             qs = tuple(qubit(t) for t in m.group(2).split(","))
             ops.append(Op("delay", (float(m.group(1)),), qs))
-            continue
+            return
         if stmt.startswith("gphase"):
             # Global phase is unobservable; Arvak does not emit it today.
-            continue
+            return
         if m := _GATE_CALL.match(stmt):
             name, params_text, args = m.group(1), m.group(2), m.group(3)
             if name not in ARVAK_GATES and name not in ("reset", "barrier"):
@@ -189,10 +339,11 @@ def parse_arvak_qasm(text: str) -> ParsedCircuit:
             params = tuple(eval_angle(p) for p in _split_params(params_text or ""))
             qs = tuple(qubit(t) for t in args.split(","))
             ops.append(Op(_CANONICAL.get(name, name), params, qs))
-            continue
+            return
         raise ValueError(f"unsupported statement in arvak output: {stmt!r}")
 
-    return ParsedCircuit(num_qubits, num_clbits, tuple(ops))
+    ops = block(_statements(text))
+    return ParsedCircuit(counts[0], counts[1], tuple(ops))
 
 
 _CANONICAL = {"U": "u3", "r": "prx"}
@@ -464,6 +615,10 @@ def lower(ops: Iterable[Op], supported: frozenset[str] | set[str]) -> list[Op]:
     stack = list(reversed(list(ops)))
     while stack:
         op = stack.pop()
+        if op.is_block:
+            result.append(if_else(op.condition, lower(op.true_ops, supported),
+                                  lower(op.false_ops, supported)))
+            continue
         if op.name in supported or op.name in DIRECTIVES:
             result.append(op)
             continue
@@ -475,6 +630,7 @@ def lower(ops: Iterable[Op], supported: frozenset[str] | set[str]) -> list[Op]:
 
 
 def count_ops(ops: Iterable[Op]) -> dict[str, int]:
+    """Top-level counts; a feed-forward block counts once as ``if_else``."""
     counts: dict[str, int] = {}
     for op in ops:
         counts[op.name] = counts.get(op.name, 0) + 1
@@ -494,9 +650,27 @@ def sink_measurements(ops: Iterable[Op]) -> list[Op]:
     operation that really uses that qubit, or at the end of the circuit.
     Afterwards no SWAP follows a measurement of the state it moves, so later
     basis translation cannot bury measurements under gates.
+
+    Two measurements into the same classical bit keep their order (the later
+    one wins), and no measurement sinks past a feed-forward block, which may
+    read it.
     """
     out: list[Op] = []
     floating: dict[int, list[Op]] = {}
+
+    if has_blocks(ops := list(ops)):
+        # A block reads clbits: every measurement must land before it. Sinking
+        # stops at each block (bodies are kept as they are).
+        result: list[Op] = []
+        segment: list[Op] = []
+        for op in ops:
+            if op.is_block:
+                result += sink_measurements(segment)
+                result.append(op)
+                segment = []
+            else:
+                segment.append(op)
+        return result + sink_measurements(segment)
 
     def flush(q: int) -> None:
         for m in floating.pop(q, []):
@@ -504,6 +678,9 @@ def sink_measurements(ops: Iterable[Op]) -> list[Op]:
 
     for op in ops:
         if op.name == "measure":
+            for q in [q for q, ms in floating.items()
+                      if q != op.qubits[0] and any(m.clbits == op.clbits for m in ms)]:
+                flush(q)  # an earlier write to the same clbit lands first
             floating.setdefault(op.qubits[0], []).append(op)
         elif op.name == "swap":
             a, b = op.qubits
@@ -531,19 +708,52 @@ def _fmt(value: float) -> str:
     return repr(float(value))
 
 
+def _condition_text(clbits: tuple[int, ...], value: int, num_clbits: int,
+                    aliases: dict[tuple[int, ...], str]) -> str:
+    if len(clbits) == 1:
+        return f"c[{clbits[0]}]" if value else f"!c[{clbits[0]}]"
+    if clbits == tuple(range(num_clbits)):
+        return f"c == {value}"
+    if clbits == tuple(range(clbits[0], clbits[0] + len(clbits))):
+        return f"c[{clbits[0]}:{clbits[-1]}] == {value}"
+    return f"{aliases[clbits]} == {value}"
+
+
 def emit_qasm3(num_qubits: int, num_clbits: int, ops: Iterable[Op]) -> str:
     """OpenQASM 3.0 for index-addressed ops, in the subset Arvak parses."""
+    ops = list(ops)
     lines = ["OPENQASM 3.0;", 'include "stdgates.inc";', f"qubit[{num_qubits}] q;"]
     if num_clbits:
         lines.append(f"bit[{num_clbits}] c;")
+    aliases: dict[tuple[int, ...], str] = {}
+    for op in walk(ops):
+        if op.is_block:
+            bits = op.condition[0]
+            if len(bits) > 1 and bits != tuple(range(bits[0], bits[0] + len(bits))) \
+                    and bits not in aliases:
+                aliases[bits] = f"_cond{len(aliases)}"
+                lines.append(f"let {aliases[bits]} = c[{{{', '.join(map(str, bits))}}}];")
+    _emit_ops(ops, lines, num_clbits, aliases, "")
+    return "\n".join(lines) + "\n"
+
+
+def _emit_ops(ops: Iterable[Op], lines: list[str], num_clbits: int,
+              aliases: dict[tuple[int, ...], str], indent: str) -> None:
     for op in ops:
         qs = ", ".join(f"q[{q}]" for q in op.qubits)
-        if op.name == "measure":
-            lines.append(f"c[{op.clbits[0]}] = measure {qs};")
+        if op.is_block:
+            cond = _condition_text(op.condition[0], op.condition[1], num_clbits, aliases)
+            lines.append(f"{indent}if ({cond}) {{")
+            _emit_ops(op.true_ops, lines, num_clbits, aliases, indent + "  ")
+            if op.false_ops:
+                lines.append(f"{indent}}} else {{")
+                _emit_ops(op.false_ops, lines, num_clbits, aliases, indent + "  ")
+            lines.append(f"{indent}}}")
+        elif op.name == "measure":
+            lines.append(f"{indent}c[{op.clbits[0]}] = measure {qs};")
         elif op.name == "delay":
-            lines.append(f"delay[{int(op.params[0])}dt] {qs};")
+            lines.append(f"{indent}delay[{int(op.params[0])}dt] {qs};")
         else:
             name = _EMIT_NAME.get(op.name, op.name)
             params = f"({', '.join(_fmt(p) for p in op.params)})" if op.params else ""
-            lines.append(f"{name}{params} {qs};")
-    return "\n".join(lines) + "\n"
+            lines.append(f"{indent}{name}{params} {qs};")

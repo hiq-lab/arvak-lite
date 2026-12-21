@@ -18,7 +18,8 @@ returned.
 - **PennyLane**: a tape in gives a tape out, and a QNode in gives a QNode out,
   with the original measurement processes, shots and wire labels. Before, every
   input came back as a QNode returning `expval(PauliZ)` of all wires.
-  Mid-circuit measurements raise `ValueError`.
+  Mid-circuit measurements and `qml.cond` pass through (see Added);
+  `postselect` raises `ValueError`.
 - **PennyLane on a device**: measurements without wires (`qml.probs()`,
   `qml.counts()`, `qml.sample()`) are pinned to the physical wires of the
   original logical wires, so their shape stays `2**n_logical`.
@@ -26,7 +27,7 @@ returned.
 - **Cirq**: output uses the caller's own qubit objects (`GridQubit`,
   `NamedQubit`, `LineQubit`) and measurement keys, including multi-qubit keys
   and invert masks. Before, qubits came back as `q_0, q_1, ...` and keys were
-  lost. Classically controlled operations and unresolved sympy parameters raise.
+  lost. Unresolved sympy parameters raise.
 - **Pulser**: a `Sequence` input raises `NotImplementedError`. It used to
   compile to an empty circuit without warning.
 - **Metrics**: `gate_count` excludes measure/reset/barrier/delay. New keys:
@@ -35,8 +36,26 @@ returned.
   coupling maps are validated (an out-of-range edge used to abort the Python
   process) and a circuit wider than the device raises `ValueError`.
 
+### Added
+
+- **Dynamic circuits** (classical if/else feed-forward, arvak >= 3.0):
+  `transpile` passes Qiskit `if_test`/`IfElseOp` (bit, register and simple
+  `expr` conditions: `b`, `!b`, `b == v`, `b != v`, `reg == v`, `reg != v`),
+  Cirq `with_classical_controls` (`KeyCondition`, `SympyCondition` of the form
+  `key == int` / `key != int`, several conditions as a conjunction) and
+  PennyLane mid-circuit measurements (`reset=True` included) with `qml.cond`
+  (conditions over up to 4 measurements, else branches) through Arvak and
+  back, with and without a coupling map and basis. Loops, `switch`,
+  `BitMaskKeyCondition`, other expressions and `postselect` raise
+  `ValueError`. The Qiskit stage plugins reject control flow with a
+  `TranspilerError` naming `arvak_lite.transpile`.
+
 ### Fixed
 
+- With a coupling map, two measurements into the same classical bit could be
+  reordered while measurements were moved through routing SWAPs, so the bit
+  ended with the wrong value (e.g. `measure q1 -> c0; measure q0 -> c0`).
+  Writes to one bit now keep their order.
 - PennyLane: a compiled QNode keeps the original's shots (QNode- or
   device-level), interface, differentiation method and execution/gradient
   options; a device without fixed wires, or one that already has the device's

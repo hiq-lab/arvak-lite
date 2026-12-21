@@ -208,6 +208,8 @@ def test_qnode_on_device_gets_a_device_wide_qnode():
 
 
 def test_mid_circuit_measurement_rejected():
+    # Mid-circuit measurements and qml.cond pass through since arvak 3.0
+    # (oracle tests: test_transpile_dynamic.py) ...
     def body():
         qml.Hadamard(0)
         m = qml.measure(0)
@@ -215,8 +217,18 @@ def test_mid_circuit_measurement_rejected():
         return qml.probs(wires=[1])
 
     dev = qml.device("default.qubit", wires=2)
-    with pytest.raises(ValueError, match="mid-circuit"):
-        transpile(qml.QNode(body, dev))
+    original = qml.QNode(body, dev, mcm_method="tree-traversal")
+    np.testing.assert_allclose(transpile(original)(), original(), atol=1e-9)
+
+    # ... postselection is still rejected loudly.
+    def post():
+        qml.Hadamard(0)
+        m = qml.measure(0, postselect=1)
+        qml.cond(m, qml.PauliX)(1)
+        return qml.probs(wires=[1])
+
+    with pytest.raises(ValueError, match="postselect"):
+        transpile(qml.QNode(post, dev))
 
 
 # ---------------------------------------------------------------------------

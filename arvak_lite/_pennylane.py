@@ -9,12 +9,24 @@ Into Arvak every wire is measured into its own classical bit (``c[i]`` for
 ``tape.wires[i]``). On a device (coupling map given) those measurements show
 where each logical wire ended up after layout and routing; the reattached
 measurement processes are moved onto those physical wires.
+
+Dynamic circuits: mid-circuit measurements (``qml.measure``, also with
+``reset=True``) go into their own classical bits after the per-wire ones, and
+``qml.cond`` becomes Arvak ``if`` blocks. A condition over ``k <= 4``
+measurements is enumerated into its satisfying outcome tuples, one nested
+block per tuple (the tuples are disjoint, so this is exactly the original
+conditional). Out of Arvak, the blocks become ``Conditional`` operations on
+fresh mid-circuit measurements, and measurement processes on measurement
+values (``qml.sample(m)``, ``qml.expval(m)``, ...) are re-pointed at them.
+``postselect`` and conditions on more than 4 measurements raise.
 """
 
 from __future__ import annotations
 
+import inspect
+import uuid
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import arvak
@@ -38,6 +50,9 @@ class PennyLaneContext:
     all_wires: tuple[Any, ...]
     """What a measurement without wires (``qml.probs()``) ranges over, in
     PennyLane's order for the original device."""
+    mcms: tuple[Any, ...] = field(default=())
+    """Mid-circuit measurements in program order; ``mcms[j]`` wrote clbit
+    ``len(wires) + j``."""
 
 
 def _wireless(m: Any) -> bool:
@@ -78,20 +93,107 @@ def _tape_of(obj: Any) -> tuple[Any, Any | None]:
 
 def to_arvak(obj: Any) -> tuple[arvak.Circuit, PennyLaneContext]:
     tape, qnode = _tape_of(obj)
-    from pennylane.measurements import MidMeasureMP
-
-    for op in tape.operations:
-        if isinstance(op, MidMeasureMP) or op.name.startswith("Conditional"):
-            raise ConversionError("arvak does not support mid-circuit measurements or conditionals")
     all_wires = _all_wires(tape, qnode)
     wires = list(tape.wires)
     if any(_wireless(m) for m in tape.measurements):
         # Idle device wires are measured by ``qml.probs()`` & co.; carry them.
         wires += [w for w in all_wires if w not in wires]
+    if any(_is_mcm(op) or _is_conditional(op) for op in tape.operations):
+        return _dynamic_to_arvak(tape, qnode, wires, all_wires)
     gate_tape = qml.tape.QuantumScript(tape.operations, [], shots=tape.shots)
     qasm2 = qml.to_openqasm(gate_tape, wires=wires, rotations=False, measure_all=True)
     context = PennyLaneContext(tape, qnode, tuple(wires), all_wires)
     return arvak.from_qasm(qasm2_to_arvak_qasm3(qasm2)), context
+
+
+def _mcm_key(mp: Any) -> Any:
+    """Identity of a mid-circuit measurement that survives ``qml.map_wires``."""
+    uid = getattr(mp, "meas_uid", None)
+    if uid is None:
+        uid = getattr(mp, "id", None)
+    return uid if uid is not None else id(mp)
+
+
+def _is_mcm(op: Any) -> bool:
+    from pennylane.measurements import MidMeasureMP
+
+    return isinstance(op, MidMeasureMP)
+
+
+def _is_conditional(op: Any) -> bool:
+    return isinstance(op, qml.ops.Conditional) or op.name.startswith("Conditional")
+
+
+_MAX_CONDITION_MEASUREMENTS = 4
+
+
+def _gate_lines(ops: list[Any], wires: list[Any]) -> list[str]:
+    """Arvak QASM 3 statements (no declarations) for plain gate operations."""
+    if not ops:
+        return []
+    qasm2 = qml.to_openqasm(qml.tape.QuantumScript(ops), wires=wires, rotations=False,
+                            measure_all=False)
+    text = qasm2_to_arvak_qasm3(qasm2)
+    return [ln for ln in text.splitlines()
+            if ln and not ln.startswith(("OPENQASM", "include", "qubit[", "bit["))]
+
+
+def _dynamic_to_arvak(tape: Any, qnode: Any, wires: list[Any], all_wires: tuple[Any, ...]):
+    n = len(wires)
+    index = {w: i for i, w in enumerate(wires)}
+    mcms = [op for op in tape.operations if _is_mcm(op)]
+    clbit = {_mcm_key(mp): n + j for j, mp in enumerate(mcms)}
+    lines: list[str] = []
+    run: list[Any] = []
+
+    def flush() -> None:
+        lines.extend(_gate_lines(run, wires))
+        run.clear()
+
+    for op in tape.operations:
+        if _is_mcm(op):
+            flush()
+            if op.postselect is not None:
+                raise ConversionError("arvak does not support postselection (postselect=...)")
+            q, c = index[op.wires[0]], clbit[_mcm_key(op)]
+            lines.append(f"c[{c}] = measure q[{q}];")
+            if op.reset:  # after the measurement the qubit is |m>: flip it back to |0>
+                lines.append(f"if (c[{c}]) {{ x q[{q}]; }}")
+        elif _is_conditional(op):
+            flush()
+            lines += _conditional_lines(op, wires, clbit)
+        else:
+            run.append(op)
+    flush()
+    num_clbits = n + len(mcms)
+    text = "\n".join(["OPENQASM 3.0;", 'include "stdgates.inc";', f"qubit[{n}] q;",
+                      f"bit[{num_clbits}] c;", *lines,
+                      *(f"c[{i}] = measure q[{i}];" for i in range(n))]) + "\n"
+    context = PennyLaneContext(tape, qnode, tuple(wires), all_wires, tuple(mcms))
+    return arvak.from_qasm(text), context
+
+
+def _conditional_lines(op: Any, wires: list[Any], clbit: dict[int, int]) -> list[str]:
+    mv = op.meas_val
+    mps = list(mv.measurements)
+    if any(_mcm_key(mp) not in clbit for mp in mps):
+        raise ConversionError("a qml.cond reads a measurement that is not in the tape")
+    if len(mps) > _MAX_CONDITION_MEASUREMENTS:
+        raise ConversionError(
+            f"qml.cond over {len(mps)} mid-circuit measurements; arvak-lite supports "
+            f"up to {_MAX_CONDITION_MEASUREMENTS}"
+        )
+    body = _gate_lines([op.base], wires)
+    out: list[str] = []
+    for branch, truthy in mv.items():
+        if not bool(truthy):
+            continue
+        text = "\n".join(body)
+        for mp, bit in reversed(list(zip(mps, branch))):
+            c = clbit[_mcm_key(mp)]
+            text = f"if ({'' if int(bit) else '!'}c[{c}]) {{\n{text}\n}}"
+        out.append(text)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -144,6 +246,11 @@ def _final_positions(parsed: ParsedCircuit, num_wires: int) -> tuple[dict[int, i
     held: dict[int, int] = {}  # physical qubit -> logical wire (measured)
     gates: list[Op] = []
     for op in parsed.ops:
+        if op.name == "measure" and op.clbits[0] >= num_wires:  # mid-circuit measurement
+            if op.qubits[0] in held:
+                raise ConversionError("unexpected measurement layout in arvak output")
+            gates.append(op)
+            continue
         if op.name == "measure":
             (q,), (c,) = op.qubits, op.clbits
             if c >= num_wires or q in held:
@@ -168,17 +275,90 @@ def _final_positions(parsed: ParsedCircuit, num_wires: int) -> tuple[dict[int, i
     return {logical: physical for physical, logical in held.items()}, gates
 
 
-def _build_ops(gates: list[Op], labels: list[Any]) -> list[Any]:
+def _new_mcm(wire: Any) -> Any:
+    from pennylane.measurements import MidMeasureMP
+
+    uid = f"arvak-lite-{uuid.uuid4().hex}"
+    params = inspect.signature(MidMeasureMP.__init__).parameters
+    key = "meas_uid" if "meas_uid" in params else "id"
+    return MidMeasureMP(wires=[wire], **{key: uid})
+
+
+class _Dynamic:
+    """Mid-circuit measurements written so far: clbit -> new MidMeasureMP."""
+
+    def __init__(self, num_wires: int):
+        self.num_wires = num_wires
+        self.mcms: dict[int, Any] = {}
+
+    def condition(self, clbits: tuple[int, ...], value: int, negate: bool = False) -> Any:
+        from pennylane.measurements import MeasurementValue
+
+        if any(c not in self.mcms for c in clbits):
+            raise ConversionError("a condition reads a classical bit no mid-circuit measurement wrote")
+        want = tuple((value >> i) & 1 for i in range(len(clbits)))
+
+        def fn(*bits: Any) -> bool:
+            hit = tuple(int(b) for b in bits) == want
+            return not hit if negate else hit
+
+        return MeasurementValue([self.mcms[c] for c in clbits], processing_fn=fn)
+
+
+def _build_ops(gates: list[Op], labels: list[Any], dynamic: _Dynamic | None = None,
+               condition: Any = None) -> list[Any]:
     ops = []
     for op in lower(gates, _SUPPORTED):
         if op.name == "delay":
             continue
+        if op.is_block:
+            if dynamic is None:
+                raise ConversionError("unexpected if block in arvak output")
+            for body, negate in ((op.true_ops, False), (op.false_ops, True)):
+                if not body:
+                    continue
+                cond = dynamic.condition(*op.condition, negate=negate)
+                if condition is not None:
+                    cond = condition & cond
+                ops += _build_ops(list(body), labels, dynamic, cond)
+            continue
         if op.name == "reset":
             raise ConversionError("PennyLane tapes cannot express a reset")
         if op.name == "measure":
-            raise ConversionError("unexpected measurement in arvak output")
-        ops.append(_TABLE[op.name](op.params, [labels[q] for q in op.qubits]))
+            if dynamic is None or op.clbits[0] < dynamic.num_wires:
+                raise ConversionError("unexpected measurement in arvak output")
+            if condition is not None:
+                raise ConversionError("PennyLane cannot condition a mid-circuit measurement")
+            mp = _new_mcm(labels[op.qubits[0]])
+            dynamic.mcms[op.clbits[0]] = mp
+            ops.append(mp)
+            continue
+        gate = _TABLE[op.name](op.params, [labels[q] for q in op.qubits])
+        ops.append(gate if condition is None else qml.ops.Conditional(condition, gate))
     return ops
+
+
+def _repoint(m: Any, context: PennyLaneContext, dynamic: _Dynamic) -> Any:
+    """Point a measurement process on measurement values at the rebuilt MCMs."""
+    from pennylane.measurements import CountsMP, MeasurementValue
+
+    mv = getattr(m, "mv", None)
+    if mv is None:
+        return m
+    order = {_mcm_key(mp): len(context.wires) + j for j, mp in enumerate(context.mcms)}
+
+    def new_value(value: Any) -> Any:
+        try:
+            mps = [dynamic.mcms[order[_mcm_key(mp)]] for mp in value.measurements]
+        except KeyError as exc:
+            raise ConversionError("a measurement process reads an unknown mid-circuit "
+                                  "measurement") from exc
+        return MeasurementValue(mps, processing_fn=value.processing_fn)
+
+    obs = [new_value(v) for v in mv] if isinstance(mv, (list, tuple)) else new_value(mv)
+    if isinstance(m, CountsMP):
+        return type(m)(obs=obs, all_outcomes=m.all_outcomes)
+    return type(m)(obs=obs)
 
 
 def from_arvak(parsed: ParsedCircuit, context: PennyLaneContext, on_device: bool) -> Any:
@@ -195,7 +375,14 @@ def from_arvak(parsed: ParsedCircuit, context: PennyLaneContext, on_device: bool
             raise ConversionError("arvak moved wires although no coupling map was given")
         labels = wires
         measurements = list(tape.measurements)
-    ops = _build_ops(gates, labels)
+    if context.mcms:
+        dynamic = _Dynamic(len(wires))
+        ops = _build_ops(gates, labels, dynamic)
+        if len(dynamic.mcms) != len(context.mcms):
+            raise ConversionError("arvak output lost a mid-circuit measurement")
+        measurements = [_repoint(m, context, dynamic) for m in measurements]
+    else:
+        ops = _build_ops(gates, labels)
 
     if context.qnode is None:
         return qml.tape.QuantumScript(ops, measurements, shots=tape.shots)

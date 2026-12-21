@@ -71,7 +71,10 @@ def transpile(
     Raises:
         TypeError: unsupported circuit type.
         ValueError: invalid arguments, or a circuit arvak cannot represent
-            (unbound parameters, control flow, conditionals, ...).
+            (unbound parameters, loops, unsupported condition expressions, ...).
+            Classical if/else feed-forward is supported (Qiskit ``if_test``,
+            Cirq ``with_classical_controls``, PennyLane ``qml.measure`` +
+            ``qml.cond``).
         NotImplementedError: Pulser sequences (pulse-level input).
         RuntimeError: Arvak failed to parse or compile the circuit.
     """

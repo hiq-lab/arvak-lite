@@ -238,6 +238,54 @@ def test_sink_follows_swaps_and_stops_at_gates():
     ]
 
 
+def test_sink_keeps_order_of_writes_to_one_clbit():
+    """Regression: measure q1 -> c0, then q0 -> c0 must leave q0's value in c0."""
+    ops = [Op("x", (), (0,)), Op("measure", (), (1,), (0,)), Op("measure", (), (0,), (0,))]
+    out = sink_measurements(ops)
+    measures = [op for op in out if op.name == "measure"]
+    assert [m.qubits for m in measures] == [(1,), (0,)]
+
+
+def test_sink_stops_at_feed_forward_blocks():
+    from arvak_lite._qasm import if_else
+
+    block = if_else((0, 1), [Op("x", (), (2,))])
+    ops = [Op("measure", (), (0,), (0,)), Op("swap", (), (0, 1)), block,
+           Op("measure", (), (1,), (1,)), Op("swap", (), (1, 2))]
+    out = sink_measurements(ops)
+    # The first measurement lands before the block that reads it, after the SWAP.
+    assert out[:3] == [Op("swap", (), (0, 1)), Op("measure", (), (1,), (0,)), block]
+    assert out[3:] == [Op("swap", (), (1, 2)), Op("measure", (), (2,), (1,))]
+
+
+def test_feed_forward_round_trip_through_arvak():
+    from arvak_lite._qasm import if_else
+
+    ops = [
+        Op("h", (), (0,)),
+        Op("measure", (), (0,), (0,)),
+        if_else((0, 1), [Op("x", (), (1,))]),
+        if_else((1, 0), [Op("z", (), (1,))], [Op("ry", (0.25,), (2,)), Op("h", (), (2,))]),
+        if_else(((0, 1), 2), [Op("cx", (), (2, 0))]),
+        if_else(((2, 4), 3), [Op("s", (), (0,))]),
+        if_else((3, 0), [if_else((0, 1), [Op("cz", (), (0, 1))])], [Op("x", (), (0,))]),
+        Op("measure", (), (2,), (2,)),
+    ]
+    text = emit_qasm3(3, 5, ops)
+    assert "let _cond0 = c[{2, 4}];" in text and "c[0:1] == 2" in text
+    parsed = parse_arvak_qasm(arvak.to_qasm(arvak.from_qasm(text)))
+    assert list(parsed.ops) == ops
+    assert parse_arvak_qasm(text).ops == tuple(ops)
+
+
+def test_lower_recurses_into_blocks():
+    from arvak_lite._qasm import if_else
+
+    out = lower([if_else((0, 1), [Op("swap", (), (0, 1))], [Op("cz", (), (0, 1))])], {"cx", "h"})
+    assert [op.name for op in out[0].true_ops] == ["cx", "cx", "cx"]
+    assert [op.name for op in out[0].false_ops] == ["h", "cx", "h"]
+
+
 # ---------------------------------------------------------------------------
 # Custom gate definitions (Arvak ignores definition bodies)
 # ---------------------------------------------------------------------------

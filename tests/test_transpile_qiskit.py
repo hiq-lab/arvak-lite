@@ -286,12 +286,42 @@ def test_unbound_parameters_rejected():
 
 
 def test_control_flow_rejected():
-    qc = QuantumCircuit(1, 1)
+    # if_else passes through since arvak 3.0 (oracle tests: test_transpile_dynamic.py) ...
+    qc = QuantumCircuit(1, 2)
     qc.measure(0, 0)
     with qc.if_test((qc.clbits[0], 1)):
         qc.x(0)
-    with pytest.raises(ValueError, match="control flow"):
-        transpile(qc)
+    qc.x(0)
+    qc.measure(0, 1)
+    out = transpile(qc)
+    assert out.count_ops()["if_else"] == 1
+    assert _deferred_distribution_without_blocks(out) == {"10": 1.0}
+    # ... loops and switch are still rejected loudly.
+    loops = []
+    for kind in ("while", "for", "switch"):
+        loop = QuantumCircuit(1, 1)
+        loop.measure(0, 0)
+        if kind == "while":
+            with loop.while_loop((loop.clbits[0], 1)):
+                loop.x(0)
+        elif kind == "for":
+            with loop.for_loop(range(2)):
+                loop.x(0)
+        else:
+            with loop.switch(loop.clbits[0]) as case, case(1):
+                loop.x(0)
+        loops.append(loop)
+    for loop in loops:
+        with pytest.raises(ValueError, match="control flow"):
+            transpile(loop)
+
+
+def _deferred_distribution_without_blocks(qc: QuantumCircuit) -> dict[str, float]:
+    """Deterministic program: the measured |0> never enters the block."""
+    from qiskit_aer import AerSimulator
+
+    counts = AerSimulator(seed_simulator=1).run(qc, shots=200).result().get_counts()
+    return {k: v / 200 for k, v in counts.items()}
 
 
 def test_delay_in_dt_kept_and_seconds_rejected():

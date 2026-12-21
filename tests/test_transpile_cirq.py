@@ -202,9 +202,19 @@ def test_parameterized_circuit_rejected():
 
 
 def test_classically_controlled_rejected():
-    qc = cirq.Circuit(cirq.measure(Q[0], key="m"), cirq.X(Q[1]).with_classical_controls("m"))
-    with pytest.raises(ValueError, match="classically controlled"):
-        transpile(qc)
+    # Classically controlled operations pass through since arvak 3.0 (oracle
+    # tests: test_transpile_dynamic.py); the forms arvak cannot express are
+    # still rejected loudly.
+    qc = cirq.Circuit(cirq.X(Q[0]), cirq.measure(Q[0], key="m"),
+                      cirq.X(Q[1]).with_classical_controls("m"), cirq.measure(Q[1], key="out"))
+    out = transpile(qc)
+    assert any(isinstance(op, cirq.ClassicallyControlledOperation) for op in out.all_operations())
+    assert (cirq.Simulator(seed=1).run(out, repetitions=100).measurements["out"] == 1).all()
+    bitmask = cirq.Circuit(cirq.measure(Q[0], Q[1], key="m"),
+                           cirq.X(Q[2]).with_classical_controls(
+                               cirq.BitMaskKeyCondition("m", bitmask=1)))
+    with pytest.raises(ValueError, match="classical condition"):
+        transpile(bitmask)
 
 
 def test_empty_circuit():

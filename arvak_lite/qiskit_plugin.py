@@ -63,6 +63,14 @@ def _dag_to_arvak(dag: DAGCircuit) -> arvak.Circuit:
     order, so index ``i`` on the Arvak side is ``dag.qubits[i]`` / ``dag.clbits[i]``.
     Gates Arvak does not parse are expanded through their Qiskit definitions.
     """
+    flow = sorted({node.op.name for node in dag.control_flow_op_nodes()})
+    if flow:
+        # The stage plugins rebuild a DAG op by op; blocks are not replayed.
+        # arvak_lite.transpile() handles if_else.
+        raise TranspilerError(
+            f"arvak plugin does not support control flow ({', '.join(flow)}); "
+            "use arvak_lite.transpile for dynamic circuits"
+        )
     flat = QuantumCircuit(len(dag.qubits), len(dag.clbits))
     qubit_index = {q: i for i, q in enumerate(dag.qubits)}
     clbit_index = {c: i for i, c in enumerate(dag.clbits)}
