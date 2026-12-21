@@ -37,20 +37,20 @@ from __future__ import annotations
 from typing import Any
 
 import arvak
-from qiskit import QuantumCircuit, qasm3
-from qiskit.circuit import Gate
-from qiskit.circuit.library import get_standard_gate_name_mapping
+from qiskit import QuantumCircuit
 from qiskit.dagcircuit import DAGCircuit
 from qiskit.transpiler import PassManager, TranspilerError
 from qiskit.transpiler.basepasses import TransformationPass
 from qiskit.transpiler.passmanager_config import PassManagerConfig
-from qiskit.transpiler.preset_passmanagers.common import generate_translation_passmanager
+from qiskit.transpiler.preset_passmanagers.common import (
+    generate_translation_passmanager,
+    generate_unroll_3q,
+)
 from qiskit.transpiler.preset_passmanagers.plugin import PassManagerStagePlugin
 
+from arvak_lite import _qiskit
+from arvak_lite._qasm import ConversionError, parse_arvak_qasm
 from arvak_lite._qiskit_routing import ArvakRoutingPass
-
-_STANDARD_GATES = get_standard_gate_name_mapping()
-
 
 # ---------------------------------------------------------------------------
 # Index-preserving conversion between Qiskit DAGs and Arvak circuits
@@ -61,50 +61,30 @@ def _dag_to_arvak(dag: DAGCircuit) -> arvak.Circuit:
 
     Registers are flattened into one ``q`` and one ``c`` register in DAG bit
     order, so index ``i`` on the Arvak side is ``dag.qubits[i]`` / ``dag.clbits[i]``.
+    Gates Arvak does not parse are expanded through their Qiskit definitions.
     """
     flat = QuantumCircuit(len(dag.qubits), len(dag.clbits))
     qubit_index = {q: i for i, q in enumerate(dag.qubits)}
     clbit_index = {c: i for i, c in enumerate(dag.clbits)}
     for node in dag.topological_op_nodes():
-        if node.op.name in ("if_else", "while_loop", "for_loop", "switch_case", "box"):
-            raise TranspilerError(f"arvak plugin does not support control flow ({node.op.name})")
         flat.append(
             node.op,
             [qubit_index[q] for q in node.qargs],
             [clbit_index[c] for c in node.cargs],
+            copy=False,
         )
     try:
-        return arvak.from_qasm(qasm3.dumps(flat))
+        return _qiskit.to_arvak(flat)
+    except ConversionError as exc:
+        raise TranspilerError(f"arvak plugin: {exc}") from exc
     except Exception as exc:  # arvak raises its own error types
         raise TranspilerError(f"arvak could not import circuit: {exc}") from exc
 
 
-def _restore_standard_gate(op: Any) -> Any:
-    """QASM round trips turn non-stdgates.inc gates (rzz, ...) into generic
-    ``Gate`` objects; map them back to Qiskit's standard gate classes."""
-    std = _STANDARD_GATES.get(op.name)
-    if std is None or type(op) is not Gate or op.num_qubits != std.num_qubits:
-        return op
-    try:
-        return std.base_class(*op.params)
-    except TypeError:
-        return op
-
-
 def _arvak_to_ops(compiled: arvak.Circuit) -> list[tuple[Any, list[int], list[int]]]:
     """Return ``(operation, qubit indices, clbit indices)`` in program order."""
-    text = arvak.to_qasm(compiled)
-    if "stdgates.inc" not in text:
-        text = text.replace("OPENQASM 3.0;", 'OPENQASM 3.0;\ninclude "stdgates.inc";', 1)
-    circuit = qasm3.loads(text)
-    return [
-        (
-            _restore_standard_gate(inst.operation),
-            [circuit.find_bit(q).index for q in inst.qubits],
-            [circuit.find_bit(c).index for c in inst.clbits],
-        )
-        for inst in circuit.data
-    ]
+    parsed = parse_arvak_qasm(arvak.to_qasm(compiled))
+    return [(_qiskit.operation(op), list(op.qubits), list(op.clbits)) for op in parsed.ops]
 
 
 def _rebuild(dag: DAGCircuit, ops: list[tuple[Any, list[int], list[int]]]) -> DAGCircuit:
@@ -155,14 +135,29 @@ def _level(optimization_level: int | None) -> int:
 
 
 class ArvakInitPlugin(PassManagerStagePlugin):
-    """Arvak as the init stage — device-independent optimization before layout."""
+    """Arvak as the init stage — device-independent optimization before layout.
+
+    Qiskit's init contract is a circuit of 1- and 2-qubit operations (layout
+    and routing rely on it). Arvak keeps ``ccx``/``cswap`` when it has no
+    coupling map, so Qiskit's own 3q+ unrolling runs after it.
+    """
 
     def pass_manager(
         self,
         pass_manager_config: PassManagerConfig,
         optimization_level: int | None = None,
     ) -> PassManager:
-        return PassManager([ArvakCompilePass(optimization_level=_level(optimization_level))])
+        unroll = generate_unroll_3q(
+            pass_manager_config.target,
+            basis_gates=pass_manager_config.basis_gates,
+            approximation_degree=pass_manager_config.approximation_degree,
+            unitary_synthesis_method=pass_manager_config.unitary_synthesis_method,
+            unitary_synthesis_plugin_config=pass_manager_config.unitary_synthesis_plugin_config,
+            hls_config=pass_manager_config.hls_config,
+        )
+        pm = PassManager([ArvakCompilePass(optimization_level=_level(optimization_level))])
+        pm.append(unroll.to_flow_controller())
+        return pm
 
 
 class ArvakRoutingPlugin(PassManagerStagePlugin):
