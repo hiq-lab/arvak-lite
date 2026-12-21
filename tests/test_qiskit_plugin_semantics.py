@@ -68,7 +68,7 @@ def _transpile(
 ) -> QuantumCircuit:
     kwargs = {}
     if stage == "all":
-        kwargs = dict(init_method="arvak", routing_method="arvak", optimization_method="arvak")
+        kwargs = {"init_method": "arvak", "routing_method": "arvak", "optimization_method": "arvak"}
     else:
         kwargs = {f"{stage}_method": "arvak"}
     if layout is not None:

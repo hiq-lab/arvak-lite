@@ -15,7 +15,6 @@ from qiskit.compiler import transpile
 from qiskit.transpiler.preset_passmanagers import generate_preset_pass_manager
 from qiskit.transpiler.preset_passmanagers.plugin import list_stage_plugins
 
-
 # ---------------------------------------------------------------------------
 # Plugin registration
 # ---------------------------------------------------------------------------

@@ -184,6 +184,7 @@ class TestFreeSimulators:
         _skip_if_offline(device)
 
         import arvak
+
         from arvak_lite.transpile import _to_pyquil
 
         # Compile with arvak, convert to pyquil with correct ro register
@@ -220,7 +221,7 @@ class TestFreeSimulators:
             raise
         except Exception as e:
             if "402" in str(e):
-                pytest.skip(f"Rigetti QVM requires credits (402)")
+                pytest.skip("Rigetti QVM requires credits (402)")
             raise
 
 
@@ -340,8 +341,8 @@ class TestPulserLocal:
         compiled = arvak.compile(bell)
         seq = arvak_to_pulser(compiled, spacing=4.0)
 
-        from pulser_simulation import QutipEmulator
         import numpy as np
+        from pulser_simulation import QutipEmulator
 
         sim = QutipEmulator.from_sequence(seq)
         results = sim.run()

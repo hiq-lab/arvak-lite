@@ -61,7 +61,7 @@ def test_arvak_lite_vs_qbraid_transpile():
 
     # qBraid transpile (framework conversion, not compilation)
     t0 = time.perf_counter()
-    qbraid_result = qbraid.transpile(qc, "qiskit")
+    qbraid.transpile(qc, "qiskit")
     qbraid_time = (time.perf_counter() - t0) * 1000
 
     print(f"\n  arvak-lite: {arvak_time:.2f}ms")
