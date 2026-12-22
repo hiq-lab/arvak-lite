@@ -72,6 +72,13 @@ class Op:
     def is_block(self) -> bool:
         return self.name == IF_ELSE
 
+    @property
+    def block_condition(self) -> tuple[tuple[int, ...], int]:
+        """``(clbits, value)`` of a block; raises for any other op."""
+        if self.condition is None:
+            raise ConversionError(f"{self.name!r} is not an if_else block")
+        return self.condition
+
 
 def if_else(condition: tuple[Any, int], true_ops: Iterable[Op], false_ops: Iterable[Op] = ()) -> Op:
     """A feed-forward block; ``condition`` is ``(clbit or clbits LSB-first, value)``."""
@@ -262,9 +269,9 @@ def parse_arvak_qasm(text: str) -> ParsedCircuit:
             off, size = cregs[tok]
             return tuple(range(off, off + size))
         if m := _SLICE.match(tok):
-            off = cregs[m.group(1)][0] if m.group(1) in cregs else None
-            if off is None:
+            if m.group(1) not in cregs:
                 raise ValueError(f"unexpected clbit operand in arvak output: {tok!r}")
+            off = cregs[m.group(1)][0]
             return tuple(range(off + int(m.group(2)), off + int(m.group(3)) + 1))
         return (clbit(tok),)
 
@@ -616,7 +623,7 @@ def lower(ops: Iterable[Op], supported: frozenset[str] | set[str]) -> list[Op]:
     while stack:
         op = stack.pop()
         if op.is_block:
-            result.append(if_else(op.condition, lower(op.true_ops, supported),
+            result.append(if_else(op.block_condition, lower(op.true_ops, supported),
                                   lower(op.false_ops, supported)))
             continue
         if op.name in supported or op.name in DIRECTIVES:
@@ -728,7 +735,7 @@ def emit_qasm3(num_qubits: int, num_clbits: int, ops: Iterable[Op]) -> str:
     aliases: dict[tuple[int, ...], str] = {}
     for op in walk(ops):
         if op.is_block:
-            bits = op.condition[0]
+            bits = op.block_condition[0]
             if len(bits) > 1 and bits != tuple(range(bits[0], bits[0] + len(bits))) \
                     and bits not in aliases:
                 aliases[bits] = f"_cond{len(aliases)}"
@@ -742,7 +749,7 @@ def _emit_ops(ops: Iterable[Op], lines: list[str], num_clbits: int,
     for op in ops:
         qs = ", ".join(f"q[{q}]" for q in op.qubits)
         if op.is_block:
-            cond = _condition_text(op.condition[0], op.condition[1], num_clbits, aliases)
+            cond = _condition_text(*op.block_condition, num_clbits, aliases)
             lines.append(f"{indent}if ({cond}) {{")
             _emit_ops(op.true_ops, lines, num_clbits, aliases, indent + "  ")
             if op.false_ops:

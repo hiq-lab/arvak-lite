@@ -303,7 +303,7 @@ class _Builder:
         return [gate.on(*(self.qubits[q] for q in op.qubits))]
 
     def block(self, op: Op) -> None:
-        cond = self._condition(*op.condition)
+        cond = self._condition(*op.block_condition)
         self.ops += self._controlled(op.true_ops, cond)
         self.ops += self._controlled(op.false_ops, sympy.Not(cond))
 

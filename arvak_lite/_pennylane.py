@@ -317,7 +317,7 @@ def _build_ops(gates: list[Op], labels: list[Any], dynamic: _Dynamic | None = No
             for body, negate in ((op.true_ops, False), (op.false_ops, True)):
                 if not body:
                     continue
-                cond = dynamic.condition(*op.condition, negate=negate)
+                cond = dynamic.condition(*op.block_condition, negate=negate)
                 if condition is not None:
                     cond = condition & cond
                 ops += _build_ops(list(body), labels, dynamic, cond)
