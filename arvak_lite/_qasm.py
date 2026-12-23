@@ -1,11 +1,11 @@
-"""OpenQASM plumbing between frameworks and Arvak.
+"""OpenQASM plumbing between Qiskit and Arvak.
 
 arvak-lite talks to Arvak only through its stable core API
 (``from_qasm`` / ``to_qasm`` / ``compile``). This module owns the two text
 boundaries:
 
-- **into Arvak**: :func:`qasm2_to_arvak_qasm3` turns the OpenQASM 2.0 that
-  Cirq, PennyLane and Qrisp export into the OpenQASM 3.0 subset Arvak parses
+- **into Arvak**: :func:`qasm2_to_arvak_qasm3` turns OpenQASM 2.0
+  text into the OpenQASM 3.0 subset Arvak parses
   (register syntax, measurement syntax, ``qelib1.inc`` gate aliases);
 - **out of Arvak**: :func:`parse_arvak_qasm` reads Arvak's emitter output into
   a flat list of :class:`Op` (index-addressed, angles as floats), which the
@@ -439,7 +439,7 @@ def qasm2_to_arvak_qasm3(qasm2: str) -> str:
         if m is None:
             raise ConversionError(f"unsupported OpenQASM 2.0 statement: {stmt!r}")
         if _GPHASE.match(m.group(1)):
-            return  # global phase (Qrisp emits gphase_<id> variants): unobservable
+            return  # global phase (incl. gphase_<id> variants): unobservable
         name, params = m.group(1), _split_params(m.group(2) or "")
         gate = defs.get(name)
         if gate is not None and name not in ARVAK_GATES and name not in _ALIASES:

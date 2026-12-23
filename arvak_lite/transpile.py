@@ -3,7 +3,7 @@
     from arvak_lite import transpile
     compiled = transpile(circuit)
 
-Accepts Qiskit, Cirq, PennyLane, Qrisp, raw OpenQASM, or ``arvak.Circuit``.
+Accepts Qiskit circuits, raw OpenQASM, or ``arvak.Circuit``.
 Returns the same type you gave it — compiled, optimized, ready to run.
 """
 
@@ -33,14 +33,11 @@ def transpile(
     backend: str | None = None,
     return_metrics: bool = False,
 ) -> Any:
-    """Compile a quantum circuit. Any framework in, same framework out.
+    """Compile a quantum circuit. Same type in, same type out.
 
     Args:
         circuit: A quantum circuit in any supported format:
             - ``qiskit.QuantumCircuit``
-            - ``cirq.Circuit``
-            - ``pennylane`` ``QuantumScript``/``QuantumTape`` or ``QNode``
-            - ``qrisp.QuantumCircuit`` or ``qrisp.QuantumSession``
             - ``arvak.Circuit``
             - ``str`` (OpenQASM 3.0, or OpenQASM 2.0 with ``qelib1.inc``)
 
@@ -50,10 +47,8 @@ def transpile(
             ``[[0, 1], [1, 2], [2, 3]]`` (also accepts a Qiskit
             ``CouplingMap`` or an ``arvak.CouplingMap``). If None, all-to-all.
             With a coupling map the result lives on the *physical* qubits
-            ``0..N-1`` of the device (``cirq.LineQubit(i)``, PennyLane wire
-            ``i``, Qiskit ``q[i]``). Measurement results keep their classical
-            bits; PennyLane measurement processes are moved to the physical
-            wire each logical wire ends on. The initial/final layout is not
+            ``0..N-1`` of the device (Qiskit ``q[i]``). Measurement results
+            keep their classical bits. The initial/final layout is not
             reported for Qiskit outputs — use the Qiskit plugin
             (``routing_method="arvak"``) when you need ``circuit.layout``.
 
@@ -72,10 +67,7 @@ def transpile(
         TypeError: unsupported circuit type.
         ValueError: invalid arguments, or a circuit arvak cannot represent
             (unbound parameters, loops, unsupported condition expressions, ...).
-            Classical if/else feed-forward is supported (Qiskit ``if_test``,
-            Cirq ``with_classical_controls``, PennyLane ``qml.measure`` +
-            ``qml.cond``).
-        NotImplementedError: Pulser sequences (pulse-level input).
+            Classical if/else feed-forward (Qiskit ``if_test``) is supported.
         RuntimeError: Arvak failed to parse or compile the circuit.
     """
     del backend  # reserved
@@ -110,8 +102,8 @@ def _compile(circuit: Any, level: int, cmap: Any, basis: Any) -> Any:
     1. layout + routing (SWAPs stay explicit SWAP gates);
     2. measurements are moved forward through the routing SWAPs that follow
        them (:func:`sink_measurements`), so terminal measurements stay
-       terminal — Cirq keys and PennyLane wires can be reassembled, backends
-       that only accept final measurements accept the result, and simulators
+       terminal — backends that only accept final measurements accept the
+       result, and simulators
        that read measurements from the final state (arvak's ``run_sim``)
        report the right counts;
     3. basis translation without a coupling map, which never moves qubits.
@@ -206,7 +198,7 @@ def _to_arvak(circuit: Any) -> tuple[str, Any, Any]:
     """Convert any supported circuit to ``arvak.Circuit``.
 
     Returns ``(source_type, arvak_circuit, context)``; the context carries
-    what the reverse conversion needs (original bits, measurement keys, ...).
+    what the reverse conversion needs (the original circuit).
     """
     if isinstance(circuit, arvak.Circuit):
         return "arvak", circuit, None
@@ -221,35 +213,16 @@ def _to_arvak(circuit: Any) -> tuple[str, Any, Any]:
 
         return "qiskit", _qiskit.to_arvak(circuit), circuit
 
-    if framework == "cirq":
-        from arvak_lite import _cirq
-
-        converted, cirq_context = _cirq.to_arvak(circuit)
-        return "cirq", converted, cirq_context
-
-    if framework == "pennylane":
-        from arvak_lite import _pennylane
-
-        converted, pl_context = _pennylane.to_arvak(circuit)
-        return "pennylane", converted, pl_context
-
-    if framework == "qrisp":
-        from arvak_lite import _qrisp
-
-        converted, original = _qrisp.to_arvak(circuit)
-        return "qrisp", converted, original
-
-    if framework == "pulser":
-        raise NotImplementedError(
-            "Pulser sequences are pulse-level programs; arvak-lite compiles gate "
-            "circuits. Compile the gate circuit first, then build the Pulser "
-            "sequence from it (arvak.get_integration('pulser'))."
+    if framework is not None:
+        raise TypeError(
+            f"Unsupported circuit type: {type(circuit).__name__}. arvak-lite 0.2 "
+            f"supports Qiskit only; {framework} support was removed. Use arvak "
+            "directly, or pass the circuit as an OpenQASM string."
         )
 
     raise TypeError(
         f"Unsupported circuit type: {type(circuit).__name__}. "
-        "Supported: qiskit.QuantumCircuit, cirq.Circuit, pennylane QNode/tape, "
-        "qrisp.QuantumCircuit/QuantumSession, arvak.Circuit, or QASM string."
+        "Supported: qiskit.QuantumCircuit, arvak.Circuit, or QASM string."
     )
 
 
@@ -262,7 +235,7 @@ def _from_qasm_text(text: str) -> Any:
 
 
 def _from_arvak(compiled: Any, source_type: str, context: Any, on_device: bool) -> Any:
-    """Convert compiled ``arvak.Circuit`` back to the original framework."""
+    """Convert compiled ``arvak.Circuit`` back to the input type."""
     if source_type == "arvak":
         return compiled
     if source_type == "qasm":
@@ -273,18 +246,6 @@ def _from_arvak(compiled: Any, source_type: str, context: Any, on_device: bool) 
         from arvak_lite import _qiskit
 
         return _qiskit.from_arvak(parsed, context, on_device)
-    if source_type == "cirq":
-        from arvak_lite import _cirq
-
-        return _cirq.from_arvak(parsed, context, on_device)
-    if source_type == "pennylane":
-        from arvak_lite import _pennylane
-
-        return _pennylane.from_arvak(parsed, context, on_device)
-    if source_type == "qrisp":
-        from arvak_lite import _qrisp
-
-        return _qrisp.from_arvak(parsed, context, on_device)
     raise ConversionError(f"unknown source type {source_type!r}")
 
 
@@ -292,6 +253,7 @@ def _from_arvak(compiled: Any, source_type: str, context: Any, on_device: bool) 
 # Utilities
 # ---------------------------------------------------------------------------
 
+# Everything but Qiskit is only recognised to give a helpful error.
 _FRAMEWORKS = ("qiskit", "cirq", "pennylane", "qrisp", "pulser")
 
 
@@ -304,10 +266,3 @@ def _framework(obj: Any) -> str | None:
         if package in _FRAMEWORKS:
             return package
     return None
-
-
-def _to_pyquil(compiled: Any) -> Any:
-    """Kept for callers of arvak-lite 0.1; see :func:`arvak_lite._pyquil.to_pyquil`."""
-    from arvak_lite._pyquil import to_pyquil
-
-    return to_pyquil(compiled)

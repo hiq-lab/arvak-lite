@@ -133,51 +133,6 @@ def test_lowering_is_exact(name):
         assert equal_up_to_global_phase(_reference(lowered), _reference([op])), name
 
 
-@pytest.mark.parametrize("name", GATES)
-def test_cirq_builder_matches_qiskit(name):
-    cirq = pytest.importorskip("cirq")
-    from arvak_lite._cirq import CirqContext, from_arvak
-    from arvak_lite._qasm import ParsedCircuit
-
-    qubits = tuple(cirq.LineQubit.range(3))
-    for seed in range(3):
-        op = _op(name, seed)
-        out = from_arvak(ParsedCircuit(3, 0, (op,)), CirqContext(qubits, ()), on_device=False)
-        u = out.unitary(qubit_order=list(reversed(qubits)))
-        assert equal_up_to_global_phase(u, _reference([op])), name
-
-
-@pytest.mark.parametrize("name", GATES)
-def test_pennylane_builder_matches_qiskit(name):
-    qml = pytest.importorskip("pennylane")
-    from arvak_lite._pennylane import _build_ops
-
-    for seed in range(3):
-        op = _op(name, seed)
-        ops = _build_ops([op], [0, 1, 2])
-        u = qml.matrix(qml.tape.QuantumScript(ops, []), wire_order=[2, 1, 0])
-        assert equal_up_to_global_phase(u, _reference([op])), name
-
-
-@pytest.mark.parametrize("name", GATES)
-def test_qrisp_builder_matches_qiskit(name):
-    pytest.importorskip("qrisp")
-    from qrisp import QuantumCircuit as QrispCircuit
-
-    from arvak_lite._qasm import ParsedCircuit
-    from arvak_lite._qrisp import from_arvak
-
-    for seed in range(3):
-        op = _op(name, seed)
-        out = from_arvak(ParsedCircuit(3, 0, (op,)), QrispCircuit(3), on_device=False)
-        u = Operator(out.to_qiskit()).data
-        assert equal_up_to_global_phase(u, _reference([op])), name
-
-
-# ---------------------------------------------------------------------------
-# QASM 2.0 input
-# ---------------------------------------------------------------------------
-
 def test_qasm2_aliases_and_broadcasts():
     text = """OPENQASM 2.0;
 include "qelib1.inc";

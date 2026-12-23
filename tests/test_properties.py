@@ -4,8 +4,6 @@ Property 1: for any circuit and optimization level, ``transpile`` returns an
 equivalent circuit (same unitary up to global phase).
 Property 2: for any measured circuit and device, the compiled circuit gives
 the same exact outcome distribution and only uses coupling-map edges.
-Property 3: framework -> arvak -> framework round trips at level 0 are exact
-for every framework that is installed.
 """
 
 from __future__ import annotations
@@ -90,22 +88,3 @@ def test_device_property(qc, level, topology, basis):
              if inst.operation.num_qubits == 2 and inst.operation.name != "barrier"]
     assert on_edges(pairs, edges)
     assert_distributions_close(_deferred_distribution(out), _deferred_distribution(qc), ATOL)
-
-
-@SETTINGS
-@given(qc=circuits(max_qubits=3, max_ops=12))
-def test_cross_framework_round_trip_property(qc):
-    """Random circuits reach Cirq through Qiskit's QASM 2 exporter and come back equal."""
-    pytest.importorskip("cirq")
-    from cirq.contrib.qasm_import import circuit_from_qasm
-    from qiskit import qasm2
-    from qiskit import transpile as qiskit_transpile
-    from qiskit.transpiler.passes import RemoveBarriers
-
-    # Cirq's QASM importer knows neither barriers nor most qelib1 extras.
-    flat = RemoveBarriers()(qiskit_transpile(qc, basis_gates=["u", "cx"], optimization_level=0))
-    circuit = circuit_from_qasm(qasm2.dumps(flat))
-    out = transpile(circuit, optimization_level=0)
-    order = sorted(circuit.all_qubits())
-    assert equal_up_to_global_phase(out.unitary(qubit_order=order),
-                                    circuit.unitary(qubit_order=order))

@@ -70,6 +70,13 @@ def test_transpile_invalid_type():
         transpile(42)
 
 
+@pytest.mark.parametrize("package", ["cirq.circuits", "pennylane.tape", "qrisp.circuit"])
+def test_removed_frameworks_name_the_alternative(package):
+    foreign = type("Circuit", (), {"__module__": package})()
+    with pytest.raises(TypeError, match="supports Qiskit only"):
+        transpile(foreign)
+
+
 def test_transpile_invalid_qasm():
     with pytest.raises(RuntimeError):
         transpile("not valid qasm at all")

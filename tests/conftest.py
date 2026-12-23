@@ -1,6 +1,6 @@
 """Shared oracles and device topologies for the arvak-lite test suite.
 
-Testing doctrine: every framework is checked against its *own* simulator.
+Testing doctrine: compiled Qiskit circuits are checked against Qiskit's simulators.
 Unitary circuits are compared as matrices up to global phase; measured
 circuits are compared as exact outcome distributions (deferred measurement on
 a statevector) or with a shot-noise tolerance when sampling.
