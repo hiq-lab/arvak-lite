@@ -6,7 +6,6 @@ import pytest
 
 from arvak_lite import transpile
 
-
 BELL_QASM = """OPENQASM 3.0;
 qubit[2] q;
 h q[0];
@@ -62,13 +61,20 @@ def test_transpile_with_basis_gates():
 
 
 def test_transpile_ghz():
-    result, metrics = transpile(GHZ_QASM, return_metrics=True)
+    _, metrics = transpile(GHZ_QASM, return_metrics=True)
     assert metrics["gate_count"] >= 2
 
 
 def test_transpile_invalid_type():
     with pytest.raises(TypeError, match="Unsupported circuit type"):
         transpile(42)
+
+
+@pytest.mark.parametrize("package", ["cirq.circuits", "pennylane.tape", "qrisp.circuit"])
+def test_removed_frameworks_name_the_alternative(package):
+    foreign = type("Circuit", (), {"__module__": package})()
+    with pytest.raises(TypeError, match="supports Qiskit only"):
+        transpile(foreign)
 
 
 def test_transpile_invalid_qasm():

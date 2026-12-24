@@ -1,7 +1,6 @@
-"""arvak-lite — Lightweight quantum circuit compiler.
+"""arvak-lite — Lightweight quantum circuit compiler for Qiskit.
 
-Drop-in replacement for framework transpilers.
-One function. All frameworks. 3000x faster.
+One function, plus transpiler plugins for Qiskit. Powered by Arvak.
 
     from arvak_lite import transpile
     compiled = transpile(circuit)
@@ -11,5 +10,5 @@ from __future__ import annotations
 
 from arvak_lite.transpile import transpile
 
-__version__ = "0.1.1"
+__version__ = "0.2.0"
 __all__ = ["transpile"]
